@@ -1,0 +1,325 @@
+package codex
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Task states recorded in status files.
+const (
+	StateRunning     = "running"
+	StateCompleted   = "completed"
+	StateFailed      = "failed"
+	StateInterrupted = "interrupted"
+)
+
+// staleAfter: a running task whose status file has not been touched for
+// this long is reported stale even if its pid still exists (pid reuse,
+// wedged process). WaitTurn refreshes the file at least every heartbeat
+// slice (<=15s by default), so 90s of silence means something is wrong.
+const staleAfter = 90 * time.Second
+
+// maxStatusFiles caps how many task status files are kept.
+const maxStatusFiles = 50
+
+// TaskStatus is the persisted progress of one run/review turn, queryable
+// at any time via `mcodex status` while the task is still running.
+type TaskStatus struct {
+	ThreadID     string      `json:"threadId"`
+	TurnID       string      `json:"turnId,omitempty"`
+	PID          int         `json:"pid"`
+	Cwd          string      `json:"cwd,omitempty"`
+	Label        string      `json:"label,omitempty"` // prompt/review preview
+	State        string      `json:"state"`           // running|completed|failed|interrupted
+	Stage        string      `json:"stage,omitempty"`
+	LastActivity string      `json:"lastActivity,omitempty"`
+	PlanDone     int         `json:"planDone"`
+	PlanTotal    int         `json:"planTotal"`
+	Commands     int         `json:"commands"`
+	Files        int         `json:"files"`
+	StartedAt    time.Time   `json:"startedAt"`
+	UpdatedAt    time.Time   `json:"updatedAt"`
+	FinishedAt   *time.Time  `json:"finishedAt,omitempty"`
+	Error        string      `json:"error,omitempty"`
+	Milestones   []Milestone `json:"milestones,omitempty"`
+
+	// Stale is computed on read, never persisted: running on paper but
+	// the owning process is gone or has stopped reporting.
+	Stale bool `json:"stale,omitempty"`
+}
+
+// Elapsed is wall time from start to finish (or to now while running).
+func (s *TaskStatus) Elapsed(now time.Time) time.Duration {
+	end := now
+	if s.FinishedAt != nil {
+		end = *s.FinishedAt
+	}
+	if end.Before(s.StartedAt) {
+		return 0
+	}
+	return end.Sub(s.StartedAt)
+}
+
+// IsStale reports whether a "running" status can no longer be trusted.
+func (s *TaskStatus) IsStale(now time.Time) bool {
+	if s.State != StateRunning {
+		return false
+	}
+	if now.Sub(s.UpdatedAt) > staleAfter {
+		return true
+	}
+	return s.PID > 0 && !pidAlive(s.PID)
+}
+
+func pidAlive(pid int) bool {
+	// Signal 0 performs error checking without delivering a signal.
+	// EPERM means the process exists but is owned by someone else.
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
+// StateDir is where task status files live: $MCODEX_STATE_DIR, else
+// $XDG_STATE_HOME/mcodex, else ~/.local/state/mcodex.
+func StateDir() string {
+	if d := os.Getenv("MCODEX_STATE_DIR"); d != "" {
+		return d
+	}
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "mcodex")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(os.TempDir(), "mcodex-state")
+	}
+	return filepath.Join(home, ".local", "state", "mcodex")
+}
+
+// statusRecorder persists one task's progress as events arrive. Writes
+// are atomic (tmp file + rename) so a concurrent `mcodex status` never
+// reads a torn file. All errors are swallowed: status reporting must
+// never break the task itself.
+type statusRecorder struct {
+	dir    string
+	status TaskStatus
+	now    func() time.Time
+}
+
+func newStatusRecorder(dir, threadID, turnID, cwd, label string) *statusRecorder {
+	if dir == "" {
+		dir = StateDir()
+	}
+	now := time.Now()
+	r := &statusRecorder{dir: dir, now: time.Now, status: TaskStatus{
+		ThreadID: threadID, TurnID: turnID, PID: os.Getpid(),
+		Cwd: cwd, Label: truncate(strings.ReplaceAll(label, "\n", " "), 120),
+		State: StateRunning, Stage: "starting",
+		StartedAt: now, UpdatedAt: now,
+	}}
+	r.write()
+	pruneStatusDir(dir)
+	return r
+}
+
+// update refreshes the file from the tracker (called on every milestone
+// and on heartbeat ticks so UpdatedAt stays fresh during silence).
+func (r *statusRecorder) update(t *ProgressTracker) {
+	if r == nil {
+		return
+	}
+	snap := t.Snapshot()
+	r.status.Stage = snap.Stage
+	r.status.LastActivity = snap.LastActivity
+	r.status.PlanDone = snap.PlanDone
+	r.status.PlanTotal = snap.PlanTotal
+	r.status.Commands = snap.Commands
+	r.status.Files = snap.Files
+	r.status.Milestones = snap.Milestones
+	r.status.UpdatedAt = r.now()
+	r.write()
+}
+
+// finish writes the terminal state.
+func (r *statusRecorder) finish(t *ProgressTracker, state, errText string) {
+	if r == nil {
+		return
+	}
+	if t != nil {
+		snap := t.Snapshot()
+		r.status.Stage = snap.Stage
+		r.status.LastActivity = snap.LastActivity
+		r.status.PlanDone = snap.PlanDone
+		r.status.PlanTotal = snap.PlanTotal
+		r.status.Commands = snap.Commands
+		r.status.Files = snap.Files
+		r.status.Milestones = snap.Milestones
+	}
+	now := r.now()
+	r.status.State = state
+	r.status.Error = errText
+	r.status.UpdatedAt = now
+	r.status.FinishedAt = &now
+	r.write()
+}
+
+func (r *statusRecorder) path() string {
+	// Thread ids are uuid-like; sanitise anyway before using as filename.
+	name := strings.Map(func(c rune) rune {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+			return c
+		}
+		return '_'
+	}, r.status.ThreadID)
+	return filepath.Join(r.dir, name+".json")
+}
+
+func (r *statusRecorder) write() {
+	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+		return
+	}
+	b, err := json.MarshalIndent(r.status, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := r.path() + fmt.Sprintf(".tmp%d", os.Getpid())
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, r.path())
+}
+
+// pruneStatusDir keeps only the newest maxStatusFiles status files.
+func pruneStatusDir(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type f struct {
+		name string
+		mod  time.Time
+	}
+	var files []f
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			files = append(files, f{e.Name(), info.ModTime()})
+		}
+	}
+	if len(files) <= maxStatusFiles {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+	for _, old := range files[maxStatusFiles:] {
+		_ = os.Remove(filepath.Join(dir, old.name))
+	}
+}
+
+// ListStatuses reads all task statuses in dir ("" = StateDir), newest
+// update first, with Stale computed.
+func ListStatuses(dir string) ([]TaskStatus, error) {
+	if dir == "" {
+		dir = StateDir()
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	now := time.Now()
+	var out []TaskStatus
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var s TaskStatus
+		if json.Unmarshal(b, &s) != nil || s.ThreadID == "" {
+			continue
+		}
+		s.Stale = s.IsStale(now)
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out, nil
+}
+
+// ResolveStatus finds one task by full thread id, unique prefix, or
+// "last"/"latest" (most recently updated).
+func ResolveStatus(dir, ref string) (*TaskStatus, error) {
+	all, err := ListStatuses(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return nil, fmt.Errorf("no mcodex task status recorded yet (state dir: %s)", stateDirOr(dir))
+	}
+	if ref == "last" || ref == "latest" {
+		return &all[0], nil
+	}
+	var matches []*TaskStatus
+	for i := range all {
+		if all[i].ThreadID == ref {
+			return &all[i], nil
+		}
+		if strings.HasPrefix(all[i].ThreadID, ref) {
+			matches = append(matches, &all[i])
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return nil, fmt.Errorf("no task status matches %q (try `mcodex status` to list)", ref)
+	default:
+		var ids []string
+		for _, m := range matches {
+			ids = append(ids, m.ThreadID)
+		}
+		if len(ids) > 5 {
+			ids = ids[:5]
+		}
+		return nil, fmt.Errorf("ambiguous thread prefix %q: %s", ref, strings.Join(ids, ", "))
+	}
+}
+
+func stateDirOr(dir string) string {
+	if dir != "" {
+		return dir
+	}
+	return StateDir()
+}
+
+// FormatStatusRow is a one-line task summary for `mcodex status` lists.
+func FormatStatusRow(s TaskStatus, now time.Time) string {
+	state := s.State
+	if s.Stale {
+		state = "stale"
+	}
+	short := s.ThreadID
+	if len([]rune(short)) > 13 {
+		short = string([]rune(short)[:13])
+	}
+	plan := ""
+	if s.PlanTotal > 0 {
+		plan = fmt.Sprintf(" plan %d/%d", s.PlanDone, s.PlanTotal)
+	}
+	stage := s.Stage
+	if stage == "" {
+		stage = s.LastActivity
+	}
+	return strings.TrimRight(fmt.Sprintf("%s  %-11s [%s]%s  %s  %s",
+		short, state, FormatElapsed(s.Elapsed(now).Seconds()), plan,
+		truncate(stage, 60), truncate(s.Label, 60)), " ")
+}

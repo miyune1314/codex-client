@@ -29,7 +29,7 @@ import (
 )
 
 // Version is reported to the app-server in clientInfo.
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // DefaultCodexBin locates the codex binary: CODEX_BIN env, then known
 // install locations, then `codex` on PATH.
@@ -584,6 +584,12 @@ type WaitOptions struct {
 	OnEvent    func(method string, params map[string]any)
 	OnProgress func(line string)
 	Heartbeat  time.Duration // silence before a heartbeat line; default 15s, negative disables
+	// Status recording: progress is persisted to a per-thread status
+	// file (see StateDir) so `mcodex status` can query it mid-flight.
+	StatusDir     string // "" = StateDir()
+	DisableStatus bool   // opt out of status recording
+	Label         string // prompt/review preview shown in status lists
+	Cwd           string // recorded in the status file
 }
 
 // RunReview runs a review on a fresh thread, blocking. The review thread is
@@ -747,9 +753,12 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 		heartbeat = 15 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
-	var tracker *ProgressTracker
-	if opts.OnProgress != nil {
-		tracker = NewProgressTracker(heartbeat)
+	// Tracker always runs: it feeds both OnProgress lines and the
+	// persisted status file.
+	tracker := NewProgressTracker(heartbeat)
+	var recorder *statusRecorder
+	if !opts.DisableStatus {
+		recorder = newStatusRecorder(opts.StatusDir, threadID, turnID, opts.Cwd, opts.Label)
 	}
 	var agentText []string
 	var items []any
@@ -761,6 +770,7 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
+			recorder.finish(tracker, StateFailed, "timeout")
 			return nil, NewTimeoutError("turn/wait", map[string]any{
 				"message": fmt.Sprintf("turn %s not completed in %s; resume thread %s to continue",
 					turnID, timeout, threadID)})
@@ -778,14 +788,16 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 		select {
 		case notif = <-c.notifs:
 		case <-time.After(waitSlice):
-			if tracker != nil {
-				if line := tracker.Heartbeat(); line != "" {
-					opts.OnProgress(line)
-				}
+			// Refresh the status file even in silence so `mcodex
+			// status` sees a fresh UpdatedAt (and not "stale").
+			recorder.update(tracker)
+			if line := tracker.Heartbeat(); line != "" && opts.OnProgress != nil {
+				opts.OnProgress(line)
 			}
 			continue
 		}
 		if notif.Method == "__eof__" {
+			recorder.finish(tracker, StateFailed, "app-server exited")
 			return nil, NewError("turn/wait", map[string]any{
 				"message": "app-server exited", "stderr": c.stderrTail(10)})
 		}
@@ -798,8 +810,9 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 		if opts.OnEvent != nil {
 			opts.OnEvent(notif.Method, params)
 		}
-		if tracker != nil {
-			if line := tracker.Feed(notif.Method, params); line != "" {
+		if line := tracker.Feed(notif.Method, params); line != "" {
+			recorder.update(tracker)
+			if opts.OnProgress != nil {
 				opts.OnProgress(line)
 			}
 		}
@@ -854,6 +867,19 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 				ms := int64(d)
 				res.DurationMs = &ms
 			}
+			state := StateCompleted
+			errText := ""
+			switch res.Status {
+			case "interrupted":
+				state = StateInterrupted
+			case "completed":
+			default:
+				state = StateFailed
+				if res.Error != nil {
+					errText = truncate(ErrorMessage(res.Error), 200)
+				}
+			}
+			recorder.finish(tracker, state, errText)
 			return res, nil
 		}
 	}

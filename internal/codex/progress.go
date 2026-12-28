@@ -164,6 +164,40 @@ type ProgressTracker struct {
 	planTotal    int
 	commands     int
 	files        int
+	milestones   []Milestone
+}
+
+// Milestone is one recorded progress line, kept for status queries.
+type Milestone struct {
+	At      time.Time `json:"at"`
+	Elapsed string    `json:"elapsed"`
+	Line    string    `json:"line"`
+}
+
+// maxMilestones caps the recorded history so status files stay small.
+const maxMilestones = 20
+
+// ProgressSnapshot is a point-in-time view of a tracker, for persistence.
+type ProgressSnapshot struct {
+	StartedAt    time.Time
+	Stage        string
+	LastActivity string
+	PlanDone     int
+	PlanTotal    int
+	Commands     int
+	Files        int
+	Milestones   []Milestone
+}
+
+// Snapshot returns the tracker's current state.
+func (t *ProgressTracker) Snapshot() ProgressSnapshot {
+	ms := make([]Milestone, len(t.milestones))
+	copy(ms, t.milestones)
+	return ProgressSnapshot{
+		StartedAt: t.started, Stage: t.stage, LastActivity: t.lastActivity,
+		PlanDone: t.planDone, PlanTotal: t.planTotal,
+		Commands: t.commands, Files: t.files, Milestones: ms,
+	}
 }
 
 func NewProgressTracker(heartbeat time.Duration) *ProgressTracker {
@@ -180,11 +214,17 @@ func NewProgressTracker(heartbeat time.Duration) *ProgressTracker {
 func (t *ProgressTracker) line(what string) string {
 	now := t.Clock()
 	t.lastReport = now
-	parts := []string{fmt.Sprintf("[%s] %s", FormatElapsed(now.Sub(t.started).Seconds()), what)}
+	elapsed := FormatElapsed(now.Sub(t.started).Seconds())
+	parts := []string{fmt.Sprintf("[%s] %s", elapsed, what)}
 	if t.planTotal > 0 {
 		parts = append(parts, ProgressBar(t.planDone, t.planTotal))
 	}
-	return strings.Join(parts, " · ")
+	out := strings.Join(parts, " · ")
+	t.milestones = append(t.milestones, Milestone{At: now, Elapsed: elapsed, Line: out})
+	if len(t.milestones) > maxMilestones {
+		t.milestones = t.milestones[len(t.milestones)-maxMilestones:]
+	}
+	return out
 }
 
 func (t *ProgressTracker) Feed(method string, params map[string]any) string {

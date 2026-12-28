@@ -57,6 +57,8 @@ for line in sys.stdin:
 
 func fakeClient(t *testing.T) *Client {
 	t.Helper()
+	// Keep status files out of the real state dir during tests.
+	t.Setenv("MCODEX_STATE_DIR", t.TempDir())
 	dir := t.TempDir()
 	fake := filepath.Join(dir, "fake-codex")
 	if err := os.WriteFile(fake, []byte("#!/usr/bin/env python3\n"+fakeServer), 0o700); err != nil {

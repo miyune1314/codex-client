@@ -80,6 +80,25 @@ mcodex run --cwd /path/to/repo --effort xhigh "fix the failing tests"
 `--heartbeat 0` disables heartbeats; `--events /tmp/events.jsonl` also dumps
 every raw notification as JSONL; `--json` prints the result as one JSON object.
 
+### Check progress from another process
+
+Progress is also persisted to a per-thread status file
+(`$MCODEX_STATE_DIR`, else `$XDG_STATE_HOME/mcodex`, else
+`~/.local/state/mcodex`), refreshed on every milestone and heartbeat
+tick. `mcodex status` reads only those files — it never starts the
+app-server — so a supervising process or agent can poll a running task
+at any time:
+
+```bash
+mcodex status                 # recent tasks: state, elapsed, plan, stage
+mcodex status last            # detail: stage, counts, milestones
+mcodex status a1b2c3 --json   # machine-readable, by short id
+# a1b2c3d4e5f6  running     [03:12] plan 2/4  run tests  fix the failing tests
+```
+
+A task still marked `running` whose process died or stopped reporting
+is shown as `stale` instead of pretending to be alive.
+
 ### Steer or interrupt mid-turn
 
 While a turn runs, stdin lines control it (pipe them in, or type in a

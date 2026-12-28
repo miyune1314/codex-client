@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.0 — 2026-12-29
+
+- **Queryable task progress.** `run`/`review` now persist progress to a
+  per-thread status file (`$MCODEX_STATE_DIR`, else
+  `$XDG_STATE_HOME/mcodex`, else `~/.local/state/mcodex`): state
+  (running/completed/failed/interrupted), stage, plan x/y, command/file
+  counts, recent milestones, pid, timestamps. Writes are atomic and
+  refreshed on every milestone and heartbeat tick.
+- **New `mcodex status`** subcommand: list recent tasks, or
+  `mcodex status <thread-id|prefix|last>` for detail; `--json` for
+  machine-readable output. It reads only the status files (never starts
+  the app-server), so another process/agent can poll progress mid-flight.
+  A `running` task whose process died or stopped reporting is marked
+  `stale`.
+- Library: `WaitOptions` gains `StatusDir`, `DisableStatus`, `Label`,
+  `Cwd`; new `ListStatuses` / `ResolveStatus` / `TaskStatus` /
+  `ProgressTracker.Snapshot`. Fully backward compatible.
+
 ## 1.0.0 — 2026-12-29
 
 Rewritten in Go; the Python implementation is removed.

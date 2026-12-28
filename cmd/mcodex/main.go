@@ -34,6 +34,7 @@ const usage = `mcodex — drive Codex via app-server with live progress + steer/
   mcodex run [--cwd DIR] [--effort E] [--model M] [--plan] [--thread ID]
              [--events F.jsonl] [--diff-out F] [--json] PROMPT...
   mcodex review [--cwd DIR] [--base BRANCH | --commit SHA | --instructions TEXT]
+  mcodex status [--json] [--limit N] [THREAD_ID|PREFIX|last]
   mcodex threads [--cwd DIR] [--search TEXT] [--limit N] [--archived]
   mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME
   mcodex models | usage | limits | config | skills | mcp
@@ -58,6 +59,100 @@ func fail(err error) int {
 }
 
 func progress(line string) { fmt.Fprintln(os.Stderr, line) }
+
+// statusCmd reads persisted task progress; it never starts the
+// app-server, so it is safe to poll while tasks run elsewhere.
+func statusCmd(args []string) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	jsonOut := fs.Bool("json", false, "")
+	limit := fs.Int("limit", 10, "")
+	// Accept flags after the positional ref too (`status last --json`):
+	// flag.Parse stops at the first non-flag, so loop until exhausted.
+	var positional []string
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			return 2
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		positional = append(positional, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	now := time.Now()
+	if len(positional) > 0 {
+		ref := positional[0]
+		s, err := codex.ResolveStatus("", ref)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcodex status:", err)
+			return 1
+		}
+		if *jsonOut {
+			printJSON(s, 1<<20)
+			return 0
+		}
+		state := s.State
+		if s.Stale {
+			state += " (stale: process gone or stopped reporting)"
+		}
+		fmt.Printf("thread   %s\n", s.ThreadID)
+		fmt.Printf("state    %s\n", state)
+		fmt.Printf("elapsed  %s  (started %s, updated %s)\n",
+			codex.FormatElapsed(s.Elapsed(now).Seconds()),
+			s.StartedAt.Format("15:04:05"), s.UpdatedAt.Format("15:04:05"))
+		if s.PlanTotal > 0 {
+			fmt.Printf("plan     %s\n", codex.ProgressBar(s.PlanDone, s.PlanTotal))
+		}
+		if s.Stage != "" {
+			fmt.Printf("stage    %s\n", s.Stage)
+		}
+		if s.LastActivity != "" {
+			fmt.Printf("last     %s\n", s.LastActivity)
+		}
+		fmt.Printf("counts   %d commands, %d file changes\n", s.Commands, s.Files)
+		if s.Label != "" {
+			fmt.Printf("task     %s\n", s.Label)
+		}
+		if s.Cwd != "" {
+			fmt.Printf("cwd      %s\n", s.Cwd)
+		}
+		if s.Error != "" {
+			fmt.Printf("error    %s\n", s.Error)
+		}
+		if len(s.Milestones) > 0 {
+			fmt.Println("milestones:")
+			for _, m := range s.Milestones {
+				fmt.Println("  " + m.Line)
+			}
+		}
+		return 0
+	}
+	all, err := codex.ListStatuses("")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex status:", err)
+		return 1
+	}
+	if *limit > 0 && len(all) > *limit {
+		all = all[:*limit]
+	}
+	if *jsonOut {
+		if all == nil {
+			all = []codex.TaskStatus{}
+		}
+		printJSON(all, 1<<20)
+		return 0
+	}
+	if len(all) == 0 {
+		fmt.Fprintf(os.Stderr, "no mcodex tasks recorded yet (state dir: %s)\n", codex.StateDir())
+		return 0
+	}
+	for _, s := range all {
+		fmt.Println(codex.FormatStatusRow(s, now))
+	}
+	fmt.Fprintln(os.Stderr, `detail: mcodex status <short-id|last>`)
+	return 0
+}
 
 func eventsHandler(path string) func(string, map[string]any) {
 	if path == "" {
@@ -162,6 +257,9 @@ func run(args []string) int {
 		fmt.Print(usage)
 		return 0
 	}
+	if cmd == "status" {
+		return statusCmd(rest)
+	}
 
 	wd, _ := os.Getwd()
 
@@ -251,6 +349,8 @@ func run(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "turn=%s\n", turn)
 		control(cx, tid, turn)
+		waitOpts.Label = strings.Join(positional, " ")
+		waitOpts.Cwd = *cwdFlag
 		result, err := cx.WaitTurn(tid, turn, waitOpts)
 		if err != nil {
 			return fail(err)
@@ -270,6 +370,13 @@ func run(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "thread=%s turn=%s\n", tid, turn)
 		control(cx, tid, turn)
+		waitOpts.Label = "review"
+		if *base != "" {
+			waitOpts.Label = "review vs " + *base
+		} else if *instructions != "" {
+			waitOpts.Label = "review: " + *instructions
+		}
+		waitOpts.Cwd = *cwdFlag
 		result, err := cx.WaitTurn(tid, turn, waitOpts)
 		if err != nil {
 			return fail(err)
