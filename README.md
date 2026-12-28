@@ -40,6 +40,10 @@ go install github.com/miyune1314/codex-client/cmd/mcodex@latest
 go build -o mcodex ./cmd/mcodex
 ```
 
+Prebuilt binaries for linux/darwin/windows (amd64 + arm64) are attached
+to each [GitHub Release](https://github.com/miyune1314/codex-client/releases)
+with `checksums.txt`.
+
 ## Requirements
 
 A `codex` binary with `app-server` support, already configured/logged in
@@ -98,6 +102,44 @@ mcodex status a1b2c3 --json   # machine-readable, by short id
 
 A task still marked `running` whose process died or stopped reporting
 is shown as `stale` instead of pretending to be alive.
+
+Tag tasks with `--label` and filter by them; `--running` shows only
+in-flight work, so parallel tasks fit on one screen:
+
+```bash
+mcodex run --label ci --label urgent "fix the build"
+mcodex status --running --label ci
+```
+
+When a turn finishes, the final answer and diff are saved next to the
+status file (`<thread>.answer.txt`, `<thread>.diff`); `mcodex status
+<id>` prints their paths.
+
+### Queue several tasks
+
+`mcodex queue` runs prompts from a file with bounded concurrency.
+Each line is a prompt, or a JSON object with `prompt`/`cwd`/`tags`/
+`timeout`. A failed task is retried once; the summary reports attempts.
+
+```bash
+cat > tasks.txt <<'EOF'
+fix the failing tests
+{"prompt": "update the docs", "tags": ["docs"], "timeout": "10m"}
+EOF
+mcodex queue --concurrency 2 --label batch tasks.txt
+mcodex status --running --label batch   # watch them from elsewhere
+```
+
+### Timeouts
+
+`--timeout` accepts seconds or a duration (`90s`, `10m`, `1h`). On
+timeout mcodex interrupts the turn and reports it explicitly
+(`timed out: turn interrupted by --timeout`, status `interrupted`
+with `timedOut: true`) instead of just giving up:
+
+```bash
+mcodex run --timeout 10m "long refactor"
+```
 
 ### Steer or interrupt mid-turn
 

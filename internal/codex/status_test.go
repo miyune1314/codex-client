@@ -10,7 +10,7 @@ import (
 func TestStatusRecorderAndResolve(t *testing.T) {
 	dir := t.TempDir()
 	tr := NewProgressTracker(15 * time.Second)
-	r := newStatusRecorder(dir, "thread-aaaa1111", "turn1", "/repo", "fix the tests\nplease")
+	r := newStatusRecorder(dir, "thread-aaaa1111", "turn1", "/repo", "fix the tests\nplease", []string{"ci", "urgent,ci"}, 1)
 	tr.Feed("turn/started", map[string]any{})
 	tr.Feed("turn/plan/updated", map[string]any{"plan": []any{
 		map[string]any{"step": "a", "status": "completed"},
@@ -38,7 +38,7 @@ func TestStatusRecorderAndResolve(t *testing.T) {
 	}
 
 	// Second, newer task: `last` resolves to it; shared prefix is ambiguous.
-	r2 := newStatusRecorder(dir, "thread-bbbb2222", "turn2", "/repo", "other")
+	r2 := newStatusRecorder(dir, "thread-bbbb2222", "turn2", "/repo", "other", []string{"docs"}, 1)
 	r2.finish(tr, StateCompleted, "")
 	last, err := ResolveStatus(dir, "last")
 	if err != nil || last.ThreadID != "thread-bbbb2222" || last.State != StateCompleted {

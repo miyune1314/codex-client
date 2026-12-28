@@ -32,9 +32,13 @@ import (
 const usage = `mcodex — drive Codex via app-server with live progress + steer/interrupt.
 
   mcodex run [--cwd DIR] [--effort E] [--model M] [--plan] [--thread ID]
+             [--label TAG]... [--timeout 90s|10m|600]
              [--events F.jsonl] [--diff-out F] [--json] PROMPT...
+  mcodex queue [--concurrency N] [--cwd DIR] [--label TAG]...
+             [--timeout 10m] FILE   # one prompt per line, or JSON lines
   mcodex review [--cwd DIR] [--base BRANCH | --commit SHA | --instructions TEXT]
-  mcodex status [--json] [--limit N] [THREAD_ID|PREFIX|last]
+  mcodex status [--json] [--limit N] [--label TAG]... [--running]
+             [THREAD_ID|PREFIX|last]
   mcodex threads [--cwd DIR] [--search TEXT] [--limit N] [--archived]
   mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME
   mcodex models | usage | limits | config | skills | mcp
@@ -60,6 +64,19 @@ func fail(err error) int {
 
 func progress(line string) { fmt.Fprintln(os.Stderr, line) }
 
+// labelList collects repeatable --label flags (comma-separated ok).
+type labelList []string
+
+func (l *labelList) String() string { return strings.Join(*l, ",") }
+func (l *labelList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*l = append(*l, part)
+		}
+	}
+	return nil
+}
+
 // statusCmd reads persisted task progress; it never starts the
 // app-server, so it is safe to poll while tasks run elsewhere.
 func statusCmd(args []string) int {
@@ -67,6 +84,9 @@ func statusCmd(args []string) int {
 	fs.SetOutput(os.Stderr)
 	jsonOut := fs.Bool("json", false, "")
 	limit := fs.Int("limit", 10, "")
+	running := fs.Bool("running", false, "")
+	var labels labelList
+	fs.Var(&labels, "label", "")
 	// Accept flags after the positional ref too (`status last --json`):
 	// flag.Parse stops at the first non-flag, so loop until exhausted.
 	var positional []string
@@ -114,6 +134,21 @@ func statusCmd(args []string) int {
 		if s.Label != "" {
 			fmt.Printf("task     %s\n", s.Label)
 		}
+		if len(s.Tags) > 0 {
+			fmt.Printf("labels   %s\n", strings.Join(s.Tags, ", "))
+		}
+		if s.Attempts > 1 {
+			fmt.Printf("attempts %d\n", s.Attempts)
+		}
+		if s.TimedOut {
+			fmt.Println("timeout  yes (turn interrupted by --timeout)")
+		}
+		if s.AnswerPath != "" {
+			fmt.Printf("answer   %s\n", s.AnswerPath)
+		}
+		if s.DiffPath != "" {
+			fmt.Printf("diff     %s\n", s.DiffPath)
+		}
 		if s.Cwd != "" {
 			fmt.Printf("cwd      %s\n", s.Cwd)
 		}
@@ -133,6 +168,7 @@ func statusCmd(args []string) int {
 		fmt.Fprintln(os.Stderr, "mcodex status:", err)
 		return 1
 	}
+	all = codex.FilterStatuses(all, labels, *running)
 	if *limit > 0 && len(all) > *limit {
 		all = all[:*limit]
 	}
@@ -147,11 +183,133 @@ func statusCmd(args []string) int {
 		fmt.Fprintf(os.Stderr, "no mcodex tasks recorded yet (state dir: %s)\n", codex.StateDir())
 		return 0
 	}
+	runningCount := 0
+	for _, s := range all {
+		if s.State == codex.StateRunning && !s.Stale {
+			runningCount++
+		}
+	}
+	fmt.Fprintf(os.Stderr, "%d task(s), %d running\n", len(all), runningCount)
 	for _, s := range all {
 		fmt.Println(codex.FormatStatusRow(s, now))
 	}
 	fmt.Fprintln(os.Stderr, `detail: mcodex status <short-id|last>`)
 	return 0
+}
+
+// queueCmd runs prompts from a file with bounded concurrency; failed
+// tasks retry once. Progress per task is in `mcodex status`.
+func queueCmd(args []string) int {
+	fs := flag.NewFlagSet("queue", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	concurrency := fs.Int("concurrency", 2, "")
+	cwdFlag := fs.String("cwd", "", "")
+	effort := fs.String("effort", "", "")
+	model := fs.String("model", "", "")
+	sandbox := fs.String("sandbox", "workspace-write", "")
+	timeout := fs.String("timeout", "3600", "")
+	heartbeat := fs.Float64("heartbeat", 15, "")
+	var labels labelList
+	fs.Var(&labels, "label", "")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: mcodex queue [--concurrency N] [--cwd DIR] [--label TAG]... [--timeout 10m] FILE")
+		return 2
+	}
+	timeoutDur, err := codex.ParseTimeoutValue(*timeout)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex queue:", err)
+		return 2
+	}
+	f, err := os.Open(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex queue:", err)
+		return 1
+	}
+	defer f.Close()
+	tasks, err := codex.ParseQueue(f)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex queue:", err)
+		return 1
+	}
+	if len(tasks) == 0 {
+		fmt.Fprintln(os.Stderr, "mcodex queue: no tasks in file")
+		return 1
+	}
+	wd, _ := os.Getwd()
+	fmt.Fprintf(os.Stderr, "queue: %d task(s), concurrency %d\n", len(tasks), *concurrency)
+	results := codex.RunQueue(tasks, *concurrency, func(task codex.QueueTask, attempt int) (*codex.TurnResult, error) {
+		cwd := task.Cwd
+		if cwd == "" {
+			cwd = *cwdFlag
+		}
+		if cwd == "" {
+			cwd = wd
+		}
+		cx := codex.New(codex.Options{Cwd: cwd, Sandbox: *sandbox})
+		if _, err := cx.Start(); err != nil {
+			return nil, err
+		}
+		defer cx.Close()
+		resp, err := cx.ThreadStart(cwd, *model, false, nil)
+		if err != nil {
+			return nil, err
+		}
+		tid := threadID(resp)
+		turn, err := cx.TurnStart(tid, task.Prompt, codex.TurnOptions{
+			Effort: *effort, Model: *model, Cwd: cwd})
+		if err != nil {
+			return nil, err
+		}
+		to := task.Timeout
+		if to <= 0 {
+			to = timeoutDur
+		}
+		hb := time.Duration(*heartbeat * float64(time.Second))
+		if *heartbeat == 0 {
+			hb = -1
+		}
+		return cx.WaitTurn(tid, turn, codex.WaitOptions{
+			Timeout: to, OnProgress: progress, Heartbeat: hb,
+			Label: task.Prompt, Tags: append(append([]string{}, labels...), task.Tags...),
+			Attempt: attempt, Cwd: cwd})
+	}, func(r codex.QueueResult) {
+		status := "failed"
+		if r.OK() {
+			status = "completed"
+		} else if r.Result != nil && r.Result.TimedOut {
+			status = "timed out"
+		}
+		fmt.Fprintf(os.Stderr, "queue [%d/%d] %s (attempts %d): %s\n",
+			r.Index+1, len(tasks), status, r.Attempts, truncateLine(r.Task.Prompt, 80))
+	})
+	failed := 0
+	for _, r := range results {
+		if !r.OK() {
+			failed++
+		}
+		if r.Result != nil && r.Result.FinalText != "" {
+			fmt.Printf("--- task %d (attempts %d) ---\n%s\n", r.Index+1, r.Attempts, r.Result.FinalText)
+		}
+		if r.Err != nil {
+			fmt.Fprintf(os.Stderr, "task %d error: %v\n", r.Index+1, r.Err)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "queue done: %d/%d completed\n", len(tasks)-failed, len(tasks))
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}
+
+func truncateLine(s string, n int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len([]rune(s)) > n {
+		return string([]rune(s)[:n]) + "…"
+	}
+	return s
 }
 
 func eventsHandler(path string) func(string, map[string]any) {
@@ -212,6 +370,15 @@ func finish(result *codex.TurnResult, opts finishOpts) int {
 	}
 	fmt.Fprintf(os.Stderr, "status=%s notifications=%d duration_ms=%s changed=%v\n",
 		result.Status, result.Notifications, duration, result.ChangedFiles())
+	if result.TimedOut {
+		fmt.Fprintln(os.Stderr, "timed out: turn interrupted by --timeout")
+	}
+	if result.AnswerPath != "" {
+		fmt.Fprintln(os.Stderr, "answer saved:", result.AnswerPath)
+	}
+	if result.DiffPath != "" {
+		fmt.Fprintln(os.Stderr, "diff saved:", result.DiffPath)
+	}
 	if opts.diffOut != "" && result.Diff != "" {
 		_ = os.WriteFile(opts.diffOut, []byte(result.Diff), 0o644)
 	}
@@ -227,7 +394,7 @@ func finish(result *codex.TurnResult, opts finishOpts) int {
 	} else if result.FinalText != "" {
 		fmt.Println(result.FinalText)
 	}
-	if result.Status != "completed" {
+	if result.Status != "completed" || result.TimedOut {
 		fmt.Fprintf(os.Stderr, "resume with: mcodex run --thread %s \"continue...\"\n", result.ThreadID)
 		return 1
 	}
@@ -260,6 +427,9 @@ func run(args []string) int {
 	if cmd == "status" {
 		return statusCmd(rest)
 	}
+	if cmd == "queue" {
+		return queueCmd(rest)
+	}
 
 	wd, _ := os.Getwd()
 
@@ -277,7 +447,7 @@ func run(args []string) int {
 		diffOut      = fs.String("diff-out", "", "")
 		plan         = fs.Bool("plan", false, "")
 		jsonOut      = fs.Bool("json", false, "")
-		timeout      = fs.Float64("timeout", 3600, "")
+		timeout      = fs.String("timeout", "3600", "")
 		base         = fs.String("base", "", "")
 		commit       = fs.String("commit", "", "")
 		instructions = fs.String("instructions", "", "")
@@ -285,6 +455,8 @@ func run(args []string) int {
 		limit        = fs.Int("limit", 20, "")
 		archived     = fs.Bool("archived", false, "")
 	)
+	var labels labelList
+	fs.Var(&labels, "label", "")
 	// Python argparse put --cwd default=cwd for run/review/diff/search-files,
 	// and default=None for threads. Preserve that.
 	cwdDefault := wd
@@ -307,8 +479,14 @@ func run(args []string) int {
 	}
 	defer cx.Close()
 
+	timeoutDur, err := codex.ParseTimeoutValue(*timeout)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex:", err)
+		return 2
+	}
 	waitOpts := codex.WaitOptions{
-		Timeout:    time.Duration(*timeout * float64(time.Second)),
+		Timeout:    timeoutDur,
+		Tags:       labels,
 		OnEvent:    eventsHandler(*events),
 		OnProgress: progress,
 		Heartbeat:  time.Duration(*heartbeat * float64(time.Second)),

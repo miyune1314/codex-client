@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.2.0 — 2026-12-29
+
+- **Labels + parallel view.** `run`/`review`/`queue` accept repeatable
+  `--label TAG` (comma-separated ok); `mcodex status --label TAG
+  --running` filters to matching in-flight tasks, with a running
+  count header, so parallel tasks fit on one screen.
+- **Task queue.** New `mcodex queue [--concurrency N] FILE`: one prompt
+  per line or JSON lines (`prompt`/`cwd`/`tags`/`timeout`), bounded
+  concurrency, failed tasks retried once, attempts recorded in status
+  and the final summary.
+- **Results on disk.** On completion the final answer and diff are
+  saved next to the status file (`<thread>.answer.txt`,
+  `<thread>.diff`); paths appear in `mcodex status <id>` and on stderr.
+- **Timeouts interrupt.** `--timeout` now accepts durations (`90s`,
+  `10m`) as well as seconds; on timeout the turn is interrupted and
+  reported explicitly (status `interrupted`, `timedOut: true`).
+- **CI + releases.** GitHub Actions runs vet + race tests on push/PR;
+  `v*` tags build linux/darwin/windows amd64+arm64 binaries and publish
+  a Release with checksums.
+- Backward compatible CLI/output; library gains `Tags`/`Attempt` on
+  `WaitOptions`, `FilterStatuses`, `ParseQueue`, `RunQueue`,
+  `ParseTimeoutValue`, and `TimedOut`/`AnswerPath`/`DiffPath` on
+  `TurnResult`/`TaskStatus`.
+
 ## 1.1.0 — 2026-12-29
 
 - **Queryable task progress.** `run`/`review` now persist progress to a

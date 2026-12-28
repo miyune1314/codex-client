@@ -29,7 +29,7 @@ import (
 )
 
 // Version is reported to the app-server in clientInfo.
-const Version = "1.1.0"
+const Version = "1.2.0"
 
 // DefaultCodexBin locates the codex binary: CODEX_BIN env, then known
 // install locations, then `codex` on PATH.
@@ -70,6 +70,9 @@ type TurnResult struct {
 	Plan          []any          // last turn/plan/updated steps
 	Diff          string         // last turn/diff/updated unified diff
 	TokenUsage    map[string]any // last thread/tokenUsage/updated
+	TimedOut      bool           // turn was interrupted by WaitOptions.Timeout
+	AnswerPath    string         // persisted final-answer file (status dir)
+	DiffPath      string         // persisted diff file (status dir)
 }
 
 // ChangedFiles lists sorted unique paths from fileChange items.
@@ -589,7 +592,9 @@ type WaitOptions struct {
 	StatusDir     string // "" = StateDir()
 	DisableStatus bool   // opt out of status recording
 	Label         string // prompt/review preview shown in status lists
-	Cwd           string // recorded in the status file
+	Tags          []string // user labels for `mcodex status --label` filtering
+	Attempt       int      // queue attempt number recorded in status (0/1 = first)
+	Cwd           string   // recorded in the status file
 }
 
 // RunReview runs a review on a fresh thread, blocking. The review thread is
@@ -753,12 +758,13 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 		heartbeat = 15 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
+	timedOut := false
 	// Tracker always runs: it feeds both OnProgress lines and the
 	// persisted status file.
 	tracker := NewProgressTracker(heartbeat)
 	var recorder *statusRecorder
 	if !opts.DisableStatus {
-		recorder = newStatusRecorder(opts.StatusDir, threadID, turnID, opts.Cwd, opts.Label)
+		recorder = newStatusRecorder(opts.StatusDir, threadID, turnID, opts.Cwd, opts.Label, opts.Tags, opts.Attempt)
 	}
 	var agentText []string
 	var items []any
@@ -770,9 +776,22 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			recorder.finish(tracker, StateFailed, "timeout")
+			if !timedOut {
+				// Timeout: interrupt the turn and give it a grace
+				// window to report turn/completed (interrupted), so
+				// the result/status say exactly what happened.
+				timedOut = true
+				if opts.OnProgress != nil {
+					opts.OnProgress(fmt.Sprintf("■ timeout after %s — interrupting turn", timeout))
+				}
+				_, _ = c.Interrupt(threadID, turnID)
+				deadline = time.Now().Add(15 * time.Second)
+				continue
+			}
+			recorder.finish(tracker, StateFailed,
+				fmt.Sprintf("timeout after %s; interrupt sent but turn did not stop", timeout))
 			return nil, NewTimeoutError("turn/wait", map[string]any{
-				"message": fmt.Sprintf("turn %s not completed in %s; resume thread %s to continue",
+				"message": fmt.Sprintf("turn %s timed out after %s and did not stop after interrupt; resume thread %s to continue",
 					turnID, timeout, threadID)})
 		}
 		waitSlice := remaining
@@ -867,19 +886,28 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 				ms := int64(d)
 				res.DurationMs = &ms
 			}
+			res.TimedOut = timedOut
 			state := StateCompleted
 			errText := ""
-			switch res.Status {
-			case "interrupted":
+			if timedOut {
 				state = StateInterrupted
-			case "completed":
-			default:
-				state = StateFailed
-				if res.Error != nil {
-					errText = truncate(ErrorMessage(res.Error), 200)
+				errText = fmt.Sprintf("timeout after %s; turn interrupted", timeout)
+			}
+			if !timedOut {
+				switch res.Status {
+				case "interrupted":
+					state = StateInterrupted
+				case "completed":
+				default:
+					state = StateFailed
+					if res.Error != nil {
+						errText = truncate(ErrorMessage(res.Error), 200)
+					}
 				}
 			}
-			recorder.finish(tracker, state, errText)
+			if recorder != nil {
+				res.AnswerPath, res.DiffPath = recorder.finishWithResult(tracker, state, errText, res)
+			}
 			return res, nil
 		}
 	}

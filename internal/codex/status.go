@@ -36,6 +36,11 @@ type TaskStatus struct {
 	PID          int         `json:"pid"`
 	Cwd          string      `json:"cwd,omitempty"`
 	Label        string      `json:"label,omitempty"` // prompt/review preview
+	Tags         []string    `json:"tags,omitempty"`  // user labels (--label)
+	Attempts     int         `json:"attempts,omitempty"`
+	TimedOut     bool        `json:"timedOut,omitempty"`
+	AnswerPath   string      `json:"answerPath,omitempty"`
+	DiffPath     string      `json:"diffPath,omitempty"`
 	State        string      `json:"state"`           // running|completed|failed|interrupted
 	Stage        string      `json:"stage,omitempty"`
 	LastActivity string      `json:"lastActivity,omitempty"`
@@ -110,7 +115,7 @@ type statusRecorder struct {
 	now    func() time.Time
 }
 
-func newStatusRecorder(dir, threadID, turnID, cwd, label string) *statusRecorder {
+func newStatusRecorder(dir, threadID, turnID, cwd, label string, tags []string, attempt int) *statusRecorder {
 	if dir == "" {
 		dir = StateDir()
 	}
@@ -118,6 +123,7 @@ func newStatusRecorder(dir, threadID, turnID, cwd, label string) *statusRecorder
 	r := &statusRecorder{dir: dir, now: time.Now, status: TaskStatus{
 		ThreadID: threadID, TurnID: turnID, PID: os.Getpid(),
 		Cwd: cwd, Label: truncate(strings.ReplaceAll(label, "\n", " "), 120),
+		Tags: normaliseTags(tags), Attempts: attempt,
 		State: StateRunning, Stage: "starting",
 		StartedAt: now, UpdatedAt: now,
 	}}
@@ -165,6 +171,77 @@ func (r *statusRecorder) finish(t *ProgressTracker, state, errText string) {
 	r.status.UpdatedAt = now
 	r.status.FinishedAt = &now
 	r.write()
+}
+
+// finishWithResult persists the final answer and diff next to the status
+// file (<thread>.answer.txt / <thread>.diff) and records their paths.
+func (r *statusRecorder) finishWithResult(t *ProgressTracker, state, errText string, res *TurnResult) (string, string) {
+	if r == nil {
+		return "", ""
+	}
+	if res != nil {
+		r.status.TimedOut = res.TimedOut
+		base := strings.TrimSuffix(r.path(), ".json")
+		if err := os.MkdirAll(r.dir, 0o755); err == nil {
+			if res.FinalText != "" {
+				p := base + ".answer.txt"
+				if os.WriteFile(p, []byte(res.FinalText+"\n"), 0o644) == nil {
+					r.status.AnswerPath = p
+				}
+			}
+			if res.Diff != "" {
+				p := base + ".diff"
+				if os.WriteFile(p, []byte(res.Diff), 0o644) == nil {
+					r.status.DiffPath = p
+				}
+			}
+		}
+	}
+	r.finish(t, state, errText)
+	return r.status.AnswerPath, r.status.DiffPath
+}
+
+func normaliseTags(tags []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, t := range tags {
+		for _, part := range strings.Split(t, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" && !seen[part] {
+				seen[part] = true
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
+
+// FilterStatuses keeps tasks matching all given labels (empty = all) and,
+// if runningOnly, only state=running (stale included, marked as such).
+func FilterStatuses(all []TaskStatus, labels []string, runningOnly bool) []TaskStatus {
+	want := normaliseTags(labels)
+	var out []TaskStatus
+	for _, s := range all {
+		if runningOnly && s.State != StateRunning {
+			continue
+		}
+		ok := true
+		for _, w := range want {
+			found := false
+			for _, t := range s.Tags {
+				if t == w {
+					found = true
+				}
+			}
+			if !found {
+				ok = false
+			}
+		}
+		if ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (r *statusRecorder) path() string {
@@ -319,7 +396,11 @@ func FormatStatusRow(s TaskStatus, now time.Time) string {
 	if stage == "" {
 		stage = s.LastActivity
 	}
-	return strings.TrimRight(fmt.Sprintf("%s  %-11s [%s]%s  %s  %s",
-		short, state, FormatElapsed(s.Elapsed(now).Seconds()), plan,
+	tags := ""
+	if len(s.Tags) > 0 {
+		tags = " [" + strings.Join(s.Tags, ",") + "]"
+	}
+	return strings.TrimRight(fmt.Sprintf("%s  %-11s [%s]%s%s  %s  %s",
+		short, state, FormatElapsed(s.Elapsed(now).Seconds()), plan, tags,
 		truncate(stage, 60), truncate(s.Label, 60)), " ")
 }
