@@ -16,8 +16,13 @@ Protocol shapes were verified against codex-cli 0.179.0 via
   as it happens, summarised to one line each by `summarize_event()`.
 - **`turn/steer`** — inject guidance into the active turn mid-flight.
 - **`turn/interrupt`** — stop a turn cleanly (status `interrupted`).
-- **Thread resume/fork**, `review/start`, `model/list`, and every other
-  app-server method via the generic `request(method, params)`.
+- **Thread resume/fork/list/read/archive/compact**, `review/start`
+  (uncommitted / base branch / commit / custom), **plan mode**
+  (`collaborationMode`), `model/list`, `config/read`, `skills/list`,
+  `mcpServerStatus/list`, `gitDiffToRemote`, fuzzy file search — typed
+  wrappers for the methods worth using, plus generic `request(method, params)`
+  for everything else. `TurnResult` carries the final plan, unified diff,
+  changed files, and token usage.
 - **Server→client requests** (approvals etc.) are answered; the default
   policy is `approvalPolicy=never` with decline-by-default if one still
   arrives. Customise via `on_server_request`.
@@ -32,6 +37,17 @@ A `codex` binary with `app-server` support, already configured/logged in
 3. `codex` on `PATH`.
 
 ## CLI
+
+```bash
+./mcodex review --cwd /path/to/repo            # review uncommitted changes
+./mcodex review --base main                    # review vs base branch
+./mcodex run --plan "design X"                 # plan mode, no edits
+./mcodex threads --cwd /path/to/repo           # list past threads
+./mcodex thread fork|archive|compact <id>      # manage a thread
+./mcodex models | config | skills | mcp        # introspection
+./mcodex diff                                  # unified diff vs remote
+./mcodex search-files query                    # fuzzy file search
+```
 
 ```bash
 ./mcodex run --cwd /path/to/repo --effort xhigh \
@@ -80,4 +96,7 @@ steer/interrupt control; revisit if the SDK stabilises.
 
 ## License
 
-MIT
+MIT + NO CLAUDE License (MITNC-1.0), SPDX `LicenseRef-MITNC-1.0` — MIT-style
+terms for everyone except Anthropic, PBC and its affiliates/products
+(Claude etc.), who receive no license of any kind. See [LICENSE](LICENSE).
+Official text: https://github.com/the-shop/mitnc (versions/MITNC-1.0).

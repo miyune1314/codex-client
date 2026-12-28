@@ -57,6 +57,16 @@ class TurnResult:
     error: Any = None
     duration_ms: Optional[int] = None
     notifications: int = 0
+    plan: list = field(default_factory=list)      # last turn/plan/updated steps
+    diff: str = ""                                 # last turn/diff/updated unified diff
+    token_usage: dict = field(default_factory=dict)  # last thread/tokenUsage/updated
+    @property
+    def changed_files(self) -> list:
+        files=[]
+        for it in self.items:
+            if isinstance(it,dict) and it.get("type")=="fileChange":
+                files += [c.get("path","") for c in it.get("changes",[])]
+        return sorted(set(f for f in files if f))
 
 
 def _text_input(text: str) -> list:
@@ -105,7 +115,7 @@ class CodexAppServer:
         self._reader.start()
         threading.Thread(target=self._drain_stderr, daemon=True).start()
         self.initialize_result = self.request("initialize", {
-            "clientInfo": {"name": "miyune-codex-client", "title": "Miyune Codex Client", "version": "0.1.0"},
+            "clientInfo": {"name": "miyune-codex-client", "title": "Miyune Codex Client", "version": "0.2.0"},
             "capabilities": {"experimentalApi": True, "requestAttestation": False},
         }, timeout=30)
         self.notify("initialized")
@@ -238,8 +248,18 @@ class CodexAppServer:
         return self.request("thread/resume", {"threadId": thread_id, **extra})
 
     def turn_start(self, thread_id: str, prompt: str, effort: Optional[str] = None,
-                   model: Optional[str] = None, cwd: Optional[str] = None, **extra) -> str:
+                   model: Optional[str] = None, cwd: Optional[str] = None,
+                   plan_mode: bool = False, output_schema: Optional[dict] = None, **extra) -> str:
         params: dict[str, Any] = {"threadId": thread_id, "input": _text_input(prompt)}
+        if plan_mode:
+            # collaborationMode settings.model is required; resolve from preset/config.
+            m = model or self._plan_model()
+            if not m:
+                raise CodexError("turn/start", "plan_mode needs a model (pass model= or set one in config)")
+            params["collaborationMode"] = {"mode": "plan", "settings": {
+                "model": m, "reasoning_effort": effort, "developer_instructions": None}}
+        if output_schema is not None:
+            params["outputSchema"] = output_schema
         if effort:
             params["effort"] = effort
         if model:
@@ -258,9 +278,83 @@ class CodexAppServer:
     def interrupt(self, thread_id: str, turn_id: str) -> Any:
         return self.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
 
+    def _plan_model(self) -> Optional[str]:
+        try:
+            for preset in (self.collaboration_modes().get("data") or []):
+                if preset.get("mode") == "plan" and preset.get("model"):
+                    return preset["model"]
+        except Exception:
+            pass
+        try:
+            cfg = (self.config_read().get("config") or {})
+            return cfg.get("model")
+        except Exception:
+            return None
+
+    # -- threads / review / introspection (methods Miyune actually uses) --
+    def thread_list(self, limit: int = 20, cwd: Optional[str] = None,
+                    search: Optional[str] = None, archived: Optional[bool] = None, **extra) -> dict:
+        params: dict[str, Any] = {"limit": limit, **extra}
+        if cwd: params["cwd"] = cwd
+        if search: params["searchTerm"] = search
+        if archived is not None: params["archived"] = archived
+        return self.request("thread/list", params)
+    def thread_read(self, thread_id: str, include_turns: bool = False) -> dict:
+        return self.request("thread/read", {"threadId": thread_id, "includeTurns": include_turns})
+    def thread_turns(self, thread_id: str, limit: int = 20, **extra) -> dict:
+        return self.request("thread/turns/list", {"threadId": thread_id, "limit": limit, **extra})
+    def thread_fork(self, thread_id: str, **extra) -> dict:
+        return self.request("thread/fork", {"threadId": thread_id, **extra})
+    def thread_archive(self, thread_id: str) -> Any:
+        return self.request("thread/archive", {"threadId": thread_id})
+    def thread_unarchive(self, thread_id: str) -> Any:
+        return self.request("thread/unarchive", {"threadId": thread_id})
+    def thread_set_name(self, thread_id: str, name: str) -> Any:
+        return self.request("thread/name/set", {"threadId": thread_id, "name": name})
+    def thread_compact(self, thread_id: str) -> Any:
+        """Compact a long thread's context (thread/compact/start)."""
+        return self.request("thread/compact/start", {"threadId": thread_id})
+    def review_start(self, thread_id: str, target: Optional[dict] = None, *,
+                     base_branch: Optional[str] = None, commit: Optional[str] = None,
+                     instructions: Optional[str] = None) -> str:
+        """Start a code review turn; returns turn id. Default: uncommitted changes."""
+        if target is None:
+            if base_branch: target = {"type": "baseBranch", "branch": base_branch}
+            elif commit: target = {"type": "commit", "sha": commit, "title": None}
+            elif instructions: target = {"type": "custom", "instructions": instructions}
+            else: target = {"type": "uncommittedChanges"}
+        resp = self.request("review/start", {"threadId": thread_id, "target": target})
+        return resp["turn"]["id"]
+    def run_review(self, cwd: Optional[str] = None, timeout: float = 3600,
+                   on_event=None, **target_kw) -> TurnResult:
+        """Fresh thread + review, blocking. Review thread is separate so it
+        doesn't pollute a working thread's context."""
+        tid = self.thread_start(cwd=cwd)["thread"]["id"]
+        turn_id = self.review_start(tid, **target_kw)
+        return self.wait_turn(tid, turn_id, timeout=timeout, on_event=on_event)
+    def model_list(self, include_hidden: bool = False, **extra) -> dict:
+        return self.request("model/list", {"includeHidden": include_hidden, **extra})
+    def collaboration_modes(self) -> dict:
+        return self.request("collaborationMode/list", {})
+    def account_rate_limits(self) -> dict:
+        return self.request("account/rateLimits/read", {})
+    def account_usage(self, thread_id: Optional[str] = None) -> dict:
+        return self.request("account/usage/read", {"threadId": thread_id} if thread_id else {})
+    def config_read(self, cwd: Optional[str] = None) -> dict:
+        return self.request("config/read", {"cwd": cwd} if cwd else {})
+    def skills_list(self, cwd: Optional[str] = None) -> dict:
+        return self.request("skills/list", {"cwds": [cwd]} if cwd else {})
+    def mcp_status(self, **extra) -> dict:
+        return self.request("mcpServerStatus/list", extra)
+    def git_diff_to_remote(self, cwd: str) -> dict:
+        return self.request("gitDiffToRemote", {"cwd": cwd})
+    def fuzzy_file_search(self, query: str, roots: list) -> dict:
+        return self.request("fuzzyFileSearch", {"query": query, "roots": roots, "cancellationToken": None})
+
     def run_turn(self, thread_id: str, prompt: str, effort: Optional[str] = None,
                  model: Optional[str] = None, cwd: Optional[str] = None,
-                 timeout: float = 3600,
+                 timeout: float = 3600, plan_mode: bool = False,
+                 output_schema: Optional[dict] = None,
                  on_event: Optional[Callable[[str, dict], None]] = None,
                  control: Optional[Callable[[str, "CodexAppServer", str, str], None]] = None,
                  ) -> TurnResult:
@@ -270,7 +364,7 @@ class CodexAppServer:
         this is the live progress feed. `control` is called with each event
         too and may call steer()/interrupt() (from another thread is also fine).
         """
-        turn_id = self.turn_start(thread_id, prompt, effort=effort, model=model, cwd=cwd)
+        turn_id = self.turn_start(thread_id, prompt, effort=effort, model=model, cwd=cwd, plan_mode=plan_mode, output_schema=output_schema)
         return self.wait_turn(thread_id, turn_id, timeout=timeout, on_event=on_event)
 
     def wait_turn(self, thread_id: str, turn_id: str, timeout: float = 3600,
@@ -279,6 +373,9 @@ class CodexAppServer:
         agent_text: list[str] = []
         items: list = []
         count = 0
+        plan: list = []
+        diff = ""
+        token_usage: dict = {}
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -295,7 +392,13 @@ class CodexAppServer:
             count += 1
             if on_event:
                 on_event(method, params)
-            if method == "item/agentMessage/delta" and params.get("turnId") == turn_id:
+            if method == "turn/plan/updated":
+                plan = params.get("plan") or plan
+            elif method == "turn/diff/updated":
+                diff = params.get("diff") or diff
+            elif method == "thread/tokenUsage/updated":
+                token_usage = params.get("tokenUsage") or token_usage
+            elif method == "item/agentMessage/delta" and params.get("turnId") == turn_id:
                 agent_text.append(params.get("delta", ""))
             elif method == "item/completed":
                 item = params.get("item") or {}
@@ -314,7 +417,7 @@ class CodexAppServer:
                     items=turn.get("items") or items,
                     error=turn.get("error"),
                     duration_ms=turn.get("durationMs"),
-                    notifications=count,
+                    notifications=count, plan=plan, diff=diff, token_usage=token_usage,
                 )
 
 
@@ -342,7 +445,8 @@ def summarize_event(method: str, params: dict) -> Optional[str]:
     if method == "turn/plan/updated":
         steps = params.get("plan") or []
         done = sum(1 for s in steps if s.get("status") == "completed")
-        return f"☰ plan {done}/{len(steps)}"
+        cur = next((s.get("step","") for s in steps if s.get("status") == "inProgress"), "")
+        return f"☰ plan {done}/{len(steps)}" + (f" · {cur[:100]}" if cur else "")
     if method == "turn/diff/updated":
         diff = params.get("diff") or ""
         return f"± diff {len(diff.splitlines())} lines"

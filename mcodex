@@ -1,84 +1,119 @@
 #!/usr/bin/env python3
 """mcodex — drive Codex via app-server with live progress + steer/interrupt.
 
-  mcodex run [--cwd DIR] [--effort low|medium|high|xhigh] [--model M]
-             [--sandbox workspace-write|read-only|danger-full-access]
-             [--thread ID] [--events FILE.jsonl] [--timeout SEC] PROMPT...
+  mcodex run [--cwd DIR] [--effort E] [--model M] [--plan] [--thread ID]
+             [--events F.jsonl] [--diff-out F] [--json] PROMPT...
+  mcodex review [--cwd DIR] [--base BRANCH | --commit SHA | --instructions TEXT]
+  mcodex threads [--cwd DIR] [--search TEXT] [--limit N] [--archived]
+  mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME
+  mcodex models | usage | limits | config | skills | mcp
+  mcodex diff [--cwd DIR]            # gitDiffToRemote unified diff
+  mcodex search-files QUERY [--cwd DIR]
 
-Progress lines go to stderr as they happen; final answer to stdout.
-While running, lines on stdin control the active turn:
-  /steer <text>   inject guidance mid-turn
-  /interrupt      stop the turn
-(only when stdin is a pipe/file; prompt comes from argv)
+run/review: progress -> stderr live, final answer -> stdout.
+While running, stdin lines control the turn: /steer <text>, /interrupt.
 """
-import argparse
-import json
-import os
-import sys
-import threading
-
+import argparse, datetime, json, os, sys, threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from codex_client import CodexAppServer, summarize_event
+from codex_client import CodexAppServer, CodexError, summarize_event
 
+def _events_handler(path):
+    f = open(path, "a") if path else None
+    def on_event(method, params):
+        if f:
+            f.write(json.dumps({"method": method, "params": params}, ensure_ascii=False) + "\n"); f.flush()
+        line = summarize_event(method, params)
+        if line: print(line, file=sys.stderr, flush=True)
+    return on_event
+
+def _control(cx, thread_id, turn_id):
+    if sys.stdin.isatty(): return
+    def loop():
+        for raw in sys.stdin:
+            raw = raw.strip()
+            try:
+                if raw.startswith("/steer "):
+                    cx.steer(thread_id, turn_id, raw[7:]); print("↪ steered", file=sys.stderr, flush=True)
+                elif raw == "/interrupt":
+                    cx.interrupt(thread_id, turn_id); print("■ interrupt sent", file=sys.stderr, flush=True)
+            except Exception as e:
+                print(f"control error: {e}", file=sys.stderr, flush=True)
+    threading.Thread(target=loop, daemon=True).start()
+
+def _finish(result, args):
+    print(f"status={result.status} notifications={result.notifications} duration_ms={result.duration_ms} "
+          f"changed={result.changed_files}", file=sys.stderr, flush=True)
+    if getattr(args, "diff_out", None) and result.diff:
+        open(args.diff_out, "w").write(result.diff)
+    if getattr(args, "json", False):
+        print(json.dumps({"threadId": result.thread_id, "turnId": result.turn_id, "status": result.status,
+                          "finalText": result.final_text, "plan": result.plan, "diff": result.diff,
+                          "changedFiles": result.changed_files, "tokenUsage": result.token_usage,
+                          "durationMs": result.duration_ms}, ensure_ascii=False))
+    elif result.final_text:
+        print(result.final_text)
+    return 0 if result.status == "completed" else 1
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="mcodex")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run")
-    r.add_argument("--cwd", default=os.getcwd())
-    r.add_argument("--effort", default=None)
-    r.add_argument("--model", default=None)
-    r.add_argument("--sandbox", default="workspace-write")
-    r.add_argument("--thread", default=None, help="resume this thread id instead of starting new")
-    r.add_argument("--events", default=None, help="append raw notifications as JSONL here")
-    r.add_argument("--timeout", type=float, default=3600)
+    ap = argparse.ArgumentParser(prog="mcodex"); sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run"); r.add_argument("--cwd", default=os.getcwd()); r.add_argument("--effort")
+    r.add_argument("--model"); r.add_argument("--sandbox", default="workspace-write")
+    r.add_argument("--thread"); r.add_argument("--events"); r.add_argument("--diff-out")
+    r.add_argument("--plan", action="store_true", help="plan collaboration mode (no edits)")
+    r.add_argument("--json", action="store_true"); r.add_argument("--timeout", type=float, default=3600)
     r.add_argument("prompt", nargs="+")
+    rv = sub.add_parser("review"); rv.add_argument("--cwd", default=os.getcwd())
+    rv.add_argument("--base"); rv.add_argument("--commit"); rv.add_argument("--instructions")
+    rv.add_argument("--events"); rv.add_argument("--json", action="store_true")
+    rv.add_argument("--timeout", type=float, default=3600)
+    th = sub.add_parser("threads"); th.add_argument("--cwd"); th.add_argument("--search")
+    th.add_argument("--limit", type=int, default=20); th.add_argument("--archived", action="store_true")
+    t = sub.add_parser("thread"); t.add_argument("action", choices=["show","fork","archive","unarchive","compact","name"])
+    t.add_argument("id"); t.add_argument("name", nargs="?")
+    for name in ("models","usage","limits","config","skills","mcp"): sub.add_parser(name)
+    d = sub.add_parser("diff"); d.add_argument("--cwd", default=os.getcwd())
+    sf = sub.add_parser("search-files"); sf.add_argument("query"); sf.add_argument("--cwd", default=os.getcwd())
     args = ap.parse_args()
+    cwd = getattr(args, "cwd", None) or os.getcwd()
 
-    events_f = open(args.events, "a") if args.events else None
-    state = {}
-
-    def on_event(method, params):
-        if events_f:
-            events_f.write(json.dumps({"method": method, "params": params}, ensure_ascii=False) + "\n")
-            events_f.flush()
-        line = summarize_event(method, params)
-        if line:
-            print(line, file=sys.stderr, flush=True)
-
-    with CodexAppServer(cwd=args.cwd, sandbox=args.sandbox) as cx:
-        if args.thread:
-            thread_id = cx.thread_resume(args.thread)["thread"]["id"]
-        else:
-            thread_id = cx.thread_start(cwd=args.cwd, model=args.model)["thread"]["id"]
-        print(f"thread={thread_id}", file=sys.stderr, flush=True)
-        turn_id = cx.turn_start(thread_id, " ".join(args.prompt),
-                                effort=args.effort, model=args.model, cwd=args.cwd)
-        state.update(thread_id=thread_id, turn_id=turn_id)
-        print(f"turn={turn_id}", file=sys.stderr, flush=True)
-
-        if not sys.stdin.isatty():
-            def control_loop():
-                for raw in sys.stdin:
-                    raw = raw.strip()
-                    try:
-                        if raw.startswith("/steer "):
-                            cx.steer(thread_id, turn_id, raw[7:])
-                            print("↪ steered", file=sys.stderr, flush=True)
-                        elif raw == "/interrupt":
-                            cx.interrupt(thread_id, turn_id)
-                            print("■ interrupt sent", file=sys.stderr, flush=True)
-                    except Exception as e:
-                        print(f"control error: {e}", file=sys.stderr, flush=True)
-            threading.Thread(target=control_loop, daemon=True).start()
-
-        result = cx.wait_turn(thread_id, turn_id, timeout=args.timeout, on_event=on_event)
-        print(f"status={result.status} notifications={result.notifications} "
-              f"duration_ms={result.duration_ms}", file=sys.stderr, flush=True)
-        if result.final_text:
-            print(result.final_text)
-        return 0 if result.status == "completed" else 1
-
+    with CodexAppServer(cwd=cwd, sandbox=getattr(args, "sandbox", "workspace-write")) as cx:
+        if args.cmd == "run":
+            tid = (cx.thread_resume(args.thread) if args.thread else cx.thread_start(cwd=args.cwd, model=args.model))["thread"]["id"]
+            print(f"thread={tid}", file=sys.stderr, flush=True)
+            turn = cx.turn_start(tid, " ".join(args.prompt), effort=args.effort, model=args.model,
+                                 cwd=args.cwd, plan_mode=args.plan)
+            print(f"turn={turn}", file=sys.stderr, flush=True); _control(cx, tid, turn)
+            return _finish(cx.wait_turn(tid, turn, timeout=args.timeout, on_event=_events_handler(args.events)), args)
+        if args.cmd == "review":
+            tid = cx.thread_start(cwd=args.cwd)["thread"]["id"]
+            turn = cx.review_start(tid, base_branch=args.base, commit=args.commit, instructions=args.instructions)
+            print(f"thread={tid} turn={turn}", file=sys.stderr, flush=True); _control(cx, tid, turn)
+            return _finish(cx.wait_turn(tid, turn, timeout=args.timeout, on_event=_events_handler(args.events)), args)
+        if args.cmd == "threads":
+            data = cx.thread_list(limit=args.limit, cwd=args.cwd, search=args.search,
+                                  archived=True if args.archived else None).get("data") or []
+            for th_ in data:
+                when = datetime.datetime.fromtimestamp(th_.get("updatedAt") or 0).strftime("%m-%d %H:%M")
+                print(f"{th_['id']}  {when}  {th_.get('cwd','')}  {(th_.get('name') or th_.get('preview') or '')[:80]}")
+            return 0
+        if args.cmd == "thread":
+            fn = {"show": lambda: cx.thread_read(args.id, include_turns=True),
+                  "fork": lambda: cx.thread_fork(args.id), "archive": lambda: cx.thread_archive(args.id),
+                  "unarchive": lambda: cx.thread_unarchive(args.id), "compact": lambda: cx.thread_compact(args.id),
+                  "name": lambda: cx.thread_set_name(args.id, args.name or "")}[args.action]
+            print(json.dumps(fn(), ensure_ascii=False, indent=2)[:8000]); return 0
+        if args.cmd == "diff":
+            print(cx.git_diff_to_remote(args.cwd).get("diff","")); return 0
+        if args.cmd == "search-files":
+            print(json.dumps(cx.fuzzy_file_search(args.query, [args.cwd]), ensure_ascii=False, indent=2)[:8000]); return 0
+        fn = {"models": cx.model_list, "usage": cx.account_usage, "limits": cx.account_rate_limits,
+              "config": lambda: cx.config_read(cwd), "skills": lambda: cx.skills_list(cwd), "mcp": cx.mcp_status}[args.cmd]
+        print(json.dumps(fn(), ensure_ascii=False, indent=2)[:12000]); return 0
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except CodexError as e:
+        print(f"error: {e}", file=sys.stderr); raise SystemExit(1)
+    except BrokenPipeError:
+        raise SystemExit(0)
