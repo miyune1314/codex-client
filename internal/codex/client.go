@@ -589,9 +589,9 @@ type WaitOptions struct {
 	Heartbeat  time.Duration // silence before a heartbeat line; default 15s, negative disables
 	// Status recording: progress is persisted to a per-thread status
 	// file (see StateDir) so `mcodex status` can query it mid-flight.
-	StatusDir     string // "" = StateDir()
-	DisableStatus bool   // opt out of status recording
-	Label         string // prompt/review preview shown in status lists
+	StatusDir     string   // "" = StateDir()
+	DisableStatus bool     // opt out of status recording
+	Label         string   // prompt/review preview shown in status lists
 	Tags          []string // user labels for `mcodex status --label` filtering
 	Attempt       int      // queue attempt number recorded in status (0/1 = first)
 	Cwd           string   // recorded in the status file

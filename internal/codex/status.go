@@ -41,7 +41,7 @@ type TaskStatus struct {
 	TimedOut     bool        `json:"timedOut,omitempty"`
 	AnswerPath   string      `json:"answerPath,omitempty"`
 	DiffPath     string      `json:"diffPath,omitempty"`
-	State        string      `json:"state"`           // running|completed|failed|interrupted
+	State        string      `json:"state"` // running|completed|failed|interrupted
 	Stage        string      `json:"stage,omitempty"`
 	LastActivity string      `json:"lastActivity,omitempty"`
 	PlanDone     int         `json:"planDone"`
