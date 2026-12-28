@@ -10,21 +10,24 @@
   mcodex diff [--cwd DIR]            # gitDiffToRemote unified diff
   mcodex search-files QUERY [--cwd DIR]
 
-run/review: progress -> stderr live, final answer -> stdout.
+run/review: milestone progress (elapsed, plan bar, heartbeat) -> stderr live,
+final answer -> stdout. --thread accepts a full id, unique prefix, or 'last'.
 While running, stdin lines control the turn: /steer <text>, /interrupt.
+Errors print a category + next step; MCODEX_VERBOSE=1 adds the raw detail.
 """
-import argparse, datetime, json, os, sys, threading
+import argparse, json, os, sys, threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from codex_client import CodexAppServer, CodexError, summarize_event
+from codex_client import CodexAppServer, CodexError, format_thread_row
 
 def _events_handler(path):
     f = open(path, "a") if path else None
     def on_event(method, params):
         if f:
             f.write(json.dumps({"method": method, "params": params}, ensure_ascii=False) + "\n"); f.flush()
-        line = summarize_event(method, params)
-        if line: print(line, file=sys.stderr, flush=True)
     return on_event
+
+def _progress(line):
+    print(line, file=sys.stderr, flush=True)
 
 def _control(cx, thread_id, turn_id):
     if sys.stdin.isatty(): return
@@ -52,18 +55,24 @@ def _finish(result, args):
                           "durationMs": result.duration_ms}, ensure_ascii=False))
     elif result.final_text:
         print(result.final_text)
+    if result.status != "completed":
+        print(f"resume with: mcodex run --thread {result.thread_id} \"continue...\"",
+              file=sys.stderr, flush=True)
     return 0 if result.status == "completed" else 1
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="mcodex"); sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run"); r.add_argument("--cwd", default=os.getcwd()); r.add_argument("--effort")
     r.add_argument("--model"); r.add_argument("--sandbox", default="workspace-write")
-    r.add_argument("--thread"); r.add_argument("--events"); r.add_argument("--diff-out")
+    r.add_argument("--thread", help="thread id, unique prefix, or 'last'")
+    r.add_argument("--heartbeat", type=float, default=15, help="progress heartbeat seconds (0=off)")
+    r.add_argument("--events"); r.add_argument("--diff-out")
     r.add_argument("--plan", action="store_true", help="plan collaboration mode (no edits)")
     r.add_argument("--json", action="store_true"); r.add_argument("--timeout", type=float, default=3600)
     r.add_argument("prompt", nargs="+")
     rv = sub.add_parser("review"); rv.add_argument("--cwd", default=os.getcwd())
     rv.add_argument("--base"); rv.add_argument("--commit"); rv.add_argument("--instructions")
+    rv.add_argument("--heartbeat", type=float, default=15)
     rv.add_argument("--events"); rv.add_argument("--json", action="store_true")
     rv.add_argument("--timeout", type=float, default=3600)
     th = sub.add_parser("threads"); th.add_argument("--cwd"); th.add_argument("--search")
@@ -78,29 +87,37 @@ def main() -> int:
 
     with CodexAppServer(cwd=cwd, sandbox=getattr(args, "sandbox", "workspace-write")) as cx:
         if args.cmd == "run":
-            tid = (cx.thread_resume(args.thread) if args.thread else cx.thread_start(cwd=args.cwd, model=args.model))["thread"]["id"]
+            tid = (cx.thread_resume(cx.resolve_thread(args.thread, cwd=args.cwd)) if args.thread
+                   else cx.thread_start(cwd=args.cwd, model=args.model))["thread"]["id"]
             print(f"thread={tid}", file=sys.stderr, flush=True)
             turn = cx.turn_start(tid, " ".join(args.prompt), effort=args.effort, model=args.model,
                                  cwd=args.cwd, plan_mode=args.plan)
             print(f"turn={turn}", file=sys.stderr, flush=True); _control(cx, tid, turn)
-            return _finish(cx.wait_turn(tid, turn, timeout=args.timeout, on_event=_events_handler(args.events)), args)
+            return _finish(cx.wait_turn(tid, turn, timeout=args.timeout,
+                                        on_event=_events_handler(args.events),
+                                        on_progress=_progress,
+                                        heartbeat_interval=args.heartbeat), args)
         if args.cmd == "review":
             tid = cx.thread_start(cwd=args.cwd)["thread"]["id"]
             turn = cx.review_start(tid, base_branch=args.base, commit=args.commit, instructions=args.instructions)
             print(f"thread={tid} turn={turn}", file=sys.stderr, flush=True); _control(cx, tid, turn)
-            return _finish(cx.wait_turn(tid, turn, timeout=args.timeout, on_event=_events_handler(args.events)), args)
+            return _finish(cx.wait_turn(tid, turn, timeout=args.timeout,
+                                        on_event=_events_handler(args.events),
+                                        on_progress=_progress,
+                                        heartbeat_interval=args.heartbeat), args)
         if args.cmd == "threads":
             data = cx.thread_list(limit=args.limit, cwd=args.cwd, search=args.search,
                                   archived=True if args.archived else None).get("data") or []
-            for th_ in data:
-                when = datetime.datetime.fromtimestamp(th_.get("updatedAt") or 0).strftime("%m-%d %H:%M")
-                print(f"{th_['id']}  {when}  {th_.get('cwd','')}  {(th_.get('name') or th_.get('preview') or '')[:80]}")
+            for th_ in sorted(data, key=lambda t: t.get("updatedAt") or 0, reverse=True):
+                print(format_thread_row(th_))
+            print("resume: mcodex run --thread <short-id|last> \"...\"", file=sys.stderr)
             return 0
         if args.cmd == "thread":
-            fn = {"show": lambda: cx.thread_read(args.id, include_turns=True),
-                  "fork": lambda: cx.thread_fork(args.id), "archive": lambda: cx.thread_archive(args.id),
-                  "unarchive": lambda: cx.thread_unarchive(args.id), "compact": lambda: cx.thread_compact(args.id),
-                  "name": lambda: cx.thread_set_name(args.id, args.name or "")}[args.action]
+            rid = cx.resolve_thread(args.id)
+            fn = {"show": lambda: cx.thread_read(rid, include_turns=True),
+                  "fork": lambda: cx.thread_fork(rid), "archive": lambda: cx.thread_archive(rid),
+                  "unarchive": lambda: cx.thread_unarchive(rid), "compact": lambda: cx.thread_compact(rid),
+                  "name": lambda: cx.thread_set_name(rid, args.name or "")}[args.action]
             print(json.dumps(fn(), ensure_ascii=False, indent=2)[:8000]); return 0
         if args.cmd == "diff":
             print(cx.git_diff_to_remote(args.cwd).get("diff","")); return 0
@@ -114,6 +131,11 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except CodexError as e:
-        print(f"error: {e}", file=sys.stderr); raise SystemExit(1)
+        print(e.friendly(verbose=bool(os.environ.get("MCODEX_VERBOSE"))), file=sys.stderr)
+        raise SystemExit(1)
+    except TimeoutError as e:
+        print(f"error (timeout): {e}\nnext step: retry with a larger --timeout, "
+              "or resume the thread with --thread last.", file=sys.stderr)
+        raise SystemExit(1)
     except BrokenPipeError:
         raise SystemExit(0)

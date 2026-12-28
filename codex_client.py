@@ -40,11 +40,72 @@ def _default_codex() -> str:
 DEFAULT_CODEX = _default_codex()
 
 
+_ERROR_HINTS = {
+    "connection": "Check the codex binary exists and runs (`codex --version`); "
+                  "set CODEX_BIN to its path if it is not on PATH.",
+    "auth": "Codex is not authenticated for this provider. Re-run its login/setup "
+            "flow, then retry; do not paste tokens into prompts or logs.",
+    "timeout": "The turn/request did not finish in time. Retry with a larger "
+               "timeout, or resume the same thread to continue where it left off.",
+    "protocol": "Client and app-server disagree on the protocol. Upgrade codex-cli "
+                "and this client together; check `codex app-server generate-ts`.",
+    "server": "The app-server/provider returned an error. Retry once; if it persists, "
+              "check provider status and the raw error detail.",
+    "unknown": "Retry once; if it persists, capture the raw error detail and stderr tail.",
+}
+
+
+def classify_error(method: str, error: Any) -> str:
+    """Bucket an error: connection | auth | timeout | protocol | server | unknown."""
+    text = json.dumps(error, ensure_ascii=False).lower() if not isinstance(error, str) else error.lower()
+    if any(k in text for k in ("timed out", "timeout", "deadline")):
+        return "timeout"
+    if any(k in text for k in ("401", "403", "unauthorized", "unauthenticated",
+                               "invalid api key", "authentication", "login required")):
+        return "auth"
+    if any(k in text for k in ("app-server exited", "connection refused", "broken pipe",
+                               "no such file", "not found: codex", "eof")):
+        return "connection"
+    if any(k in text for k in ("method not found", "-32601", "-32602", "invalid params",
+                               "unknown variant", "missing field", "deserialize")):
+        return "protocol"
+    if isinstance(error, dict) and error.get("code") is not None:
+        return "server"
+    if any(k in text for k in ("500", "502", "503", "429", "rate limit", "overloaded")):
+        return "server"
+    return "unknown"
+
+
+def _error_message(error: Any) -> str:
+    if isinstance(error, dict):
+        msg = error.get("message") or error.get("error") or ""
+        return str(msg) if msg else json.dumps(error, ensure_ascii=False)[:300]
+    return str(error)
+
+
 class CodexError(RuntimeError):
-    def __init__(self, method: str, error: Any):
-        super().__init__(f"{method}: {error}")
+    """Categorised error: `.category`, `.hint` (next step), `.error` (raw detail)."""
+
+    def __init__(self, method: str, error: Any, category: Optional[str] = None):
         self.method = method
         self.error = error
+        self.category = category or classify_error(method, error)
+        self.hint = _ERROR_HINTS[self.category]
+        super().__init__(f"[{self.category}] {method}: {_error_message(error)}")
+
+    def friendly(self, verbose: bool = False) -> str:
+        lines = [f"error ({self.category}): {_error_message(self.error)}",
+                 f"next step: {self.hint}"]
+        if verbose:
+            lines.append(f"raw: method={self.method} error={json.dumps(self.error, ensure_ascii=False, default=str)[:2000]}")
+        return "\n".join(lines)
+
+
+class CodexTimeoutError(CodexError, TimeoutError):
+    """Timeout that is both a CodexError (category/hint) and a TimeoutError."""
+
+    def __init__(self, method: str, error: Any):
+        CodexError.__init__(self, method, error, category="timeout")
 
 
 @dataclass
@@ -105,17 +166,22 @@ class CodexAppServer:
     def start(self) -> dict:
         if self.proc:
             return self.initialize_result or {}
-        self.proc = subprocess.Popen(
-            [self.codex_bin, "app-server", "--listen", "stdio://"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1, cwd=self.cwd,
-            env={**os.environ, **(self.env or {})},
-        )
+        try:
+            self.proc = subprocess.Popen(
+                [self.codex_bin, "app-server", "--listen", "stdio://"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, cwd=self.cwd,
+                env={**os.environ, **(self.env or {})},
+            )
+        except OSError as e:
+            raise CodexError("app-server/start",
+                             f"cannot launch {self.codex_bin!r}: {e}",
+                             category="connection") from e
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
         threading.Thread(target=self._drain_stderr, daemon=True).start()
         self.initialize_result = self.request("initialize", {
-            "clientInfo": {"name": "miyune-codex-client", "title": "Miyune Codex Client", "version": "0.2.0"},
+            "clientInfo": {"name": "miyune-codex-client", "title": "Miyune Codex Client", "version": "0.3.0"},
             "capabilities": {"experimentalApi": True, "requestAttestation": False},
         }, timeout=30)
         self.notify("initialized")
@@ -164,7 +230,8 @@ class CodexAppServer:
         self._send(msg)
         if not event.wait(timeout):
             self._pending.pop(rid, None)
-            raise TimeoutError(f"{method} timed out after {timeout}s; stderr tail: {self._stderr_lines[-5:]}")
+            raise CodexTimeoutError(method, {"message": f"timed out after {timeout}s",
+                                             "stderr": self._stderr_lines[-5:]})
         if "error" in slot:
             raise CodexError(method, slot["error"])
         return slot.get("result")
@@ -351,12 +418,39 @@ class CodexAppServer:
     def fuzzy_file_search(self, query: str, roots: list) -> dict:
         return self.request("fuzzyFileSearch", {"query": query, "roots": roots, "cancellationToken": None})
 
+    def resolve_thread(self, ref: str, cwd: Optional[str] = None) -> str:
+        """Resolve 'last'/'latest', a full id, or a unique id prefix to a thread id."""
+        if ref in ("last", "latest"):
+            data = self.thread_list(limit=50, cwd=cwd).get("data") or []
+            if not data:
+                raise CodexError("thread/resolve", "no threads found to resume",
+                                 category="unknown")
+            return max(data, key=lambda t: t.get("updatedAt") or 0)["id"]
+        data = self.thread_list(limit=100, cwd=cwd).get("data") or []
+        ids = [t["id"] for t in data if t.get("id")]
+        if ref in ids:
+            return ref
+        matches = [i for i in ids if i.startswith(ref)]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise CodexError("thread/resolve",
+                             f"ambiguous thread prefix {ref!r}: {', '.join(matches[:5])}",
+                             category="unknown")
+        return ref  # unknown to list (maybe archived/other cwd): let server decide
+
+    def thread_resume_latest(self, cwd: Optional[str] = None, **extra) -> dict:
+        """Resume the most recently updated thread (optionally in `cwd`)."""
+        return self.thread_resume(self.resolve_thread("last", cwd=cwd), **extra)
+
     def run_turn(self, thread_id: str, prompt: str, effort: Optional[str] = None,
                  model: Optional[str] = None, cwd: Optional[str] = None,
                  timeout: float = 3600, plan_mode: bool = False,
                  output_schema: Optional[dict] = None,
                  on_event: Optional[Callable[[str, dict], None]] = None,
                  control: Optional[Callable[[str, "CodexAppServer", str, str], None]] = None,
+                 on_progress: Optional[Callable[[str], None]] = None,
+                 heartbeat_interval: float = 15,
                  ) -> TurnResult:
         """Start a turn and block until turn/completed, streaming events.
 
@@ -365,11 +459,21 @@ class CodexAppServer:
         too and may call steer()/interrupt() (from another thread is also fine).
         """
         turn_id = self.turn_start(thread_id, prompt, effort=effort, model=model, cwd=cwd, plan_mode=plan_mode, output_schema=output_schema)
-        return self.wait_turn(thread_id, turn_id, timeout=timeout, on_event=on_event)
+        return self.wait_turn(thread_id, turn_id, timeout=timeout, on_event=on_event,
+                              on_progress=on_progress, heartbeat_interval=heartbeat_interval)
 
     def wait_turn(self, thread_id: str, turn_id: str, timeout: float = 3600,
-                  on_event: Optional[Callable[[str, dict], None]] = None) -> TurnResult:
+                  on_event: Optional[Callable[[str, dict], None]] = None,
+                  on_progress: Optional[Callable[[str], None]] = None,
+                  heartbeat_interval: float = 15) -> TurnResult:
+        """Block until turn/completed.
+
+        on_progress(line) receives milestone lines (stage, elapsed, plan
+        progress) plus a heartbeat line every `heartbeat_interval` seconds of
+        silence (0 disables), so long turns never look hung.
+        """
         deadline = time.time() + timeout
+        tracker = ProgressTracker() if on_progress else None
         agent_text: list[str] = []
         items: list = []
         count = 0
@@ -379,10 +483,17 @@ class CodexAppServer:
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
-                raise TimeoutError(f"turn {turn_id} not completed in {timeout}s")
+                raise CodexTimeoutError("turn/wait", {
+                    "message": f"turn {turn_id} not completed in {timeout}s; "
+                               f"resume thread {thread_id} to continue"})
+            wait_slice = min(remaining, heartbeat_interval) if heartbeat_interval else min(remaining, 5)
             try:
-                method, params = self.notifications.get(timeout=min(remaining, 5))
+                method, params = self.notifications.get(timeout=max(wait_slice, 0.05))
             except queue.Empty:
+                if tracker and on_progress:
+                    line = tracker.heartbeat()
+                    if line:
+                        on_progress(line)
                 continue
             if method == "__eof__":
                 raise CodexError("turn/wait", {"message": "app-server exited", "stderr": self._stderr_lines[-10:]})
@@ -392,6 +503,10 @@ class CodexAppServer:
             count += 1
             if on_event:
                 on_event(method, params)
+            if tracker and on_progress:
+                line = tracker.feed(method, params)
+                if line:
+                    on_progress(line)
             if method == "turn/plan/updated":
                 plan = params.get("plan") or plan
             elif method == "turn/diff/updated":
@@ -460,3 +575,110 @@ def summarize_event(method: str, params: dict) -> Optional[str]:
     if method == "error":
         return f"✖ error: {json.dumps(params)[:200]}"
     return None
+
+
+def format_elapsed(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return f"{s // 60:02d}:{s % 60:02d}" if s < 3600 else f"{s // 3600}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+
+
+def progress_bar(done: int, total: int, width: int = 10) -> str:
+    if total <= 0:
+        return ""
+    filled = round(width * done / total)
+    return "█" * filled + "░" * (width - filled) + f" {done}/{total} ({round(100 * done / total)}%)"
+
+
+class ProgressTracker:
+    """Milestone progress lines: [elapsed] stage · plan bar · last activity.
+
+    feed(method, params) -> line or None (noisy events suppressed);
+    heartbeat() -> line when nothing has been reported for a while.
+    Lines are plain text, easy to relay as a progress update.
+    """
+
+    def __init__(self, heartbeat_interval: float = 15, clock: Callable[[], float] = time.monotonic):
+        self.heartbeat_interval = heartbeat_interval
+        self._clock = clock
+        self.started = clock()
+        self.last_report = self.started
+        self.stage = "starting"
+        self.last_activity = ""
+        self.plan_done = 0
+        self.plan_total = 0
+        self.commands = 0
+        self.files = 0
+
+    def _line(self, what: str) -> str:
+        self.last_report = self._clock()
+        parts = [f"[{format_elapsed(self._clock() - self.started)}] {what}"]
+        if self.plan_total:
+            parts.append(progress_bar(self.plan_done, self.plan_total))
+        return " · ".join(parts)
+
+    def feed(self, method: str, params: dict) -> Optional[str]:
+        if method == "turn/started":
+            self.stage = "running"
+            return self._line("● turn started")
+        if method == "turn/plan/updated":
+            steps = params.get("plan") or []
+            self.plan_total = len(steps)
+            self.plan_done = sum(1 for s in steps if s.get("status") == "completed")
+            cur = next((s.get("step", "") for s in steps if s.get("status") == "inProgress"), "")
+            self.stage = cur or self.stage
+            self.last_activity = cur
+            return self._line(f"☰ plan" + (f": {cur[:100]}" if cur else ""))
+        if method == "item/started":
+            item = params.get("item") or {}
+            t = item.get("type", "")
+            if t == "commandExecution":
+                self.commands += 1
+                self.last_activity = f"command: {str(item.get('command', ''))[:100]}"
+                return self._line(f"▶ {self.last_activity}")
+            if t == "fileChange":
+                paths = [c.get("path", "") for c in item.get("changes", [])]
+                self.files += len(paths)
+                self.last_activity = f"editing {', '.join(paths)[:100]}"
+                return self._line(f"▶ {self.last_activity}")
+            if t == "agentMessage":
+                self.stage = "writing reply"
+            return None
+        if method == "item/completed":
+            item = params.get("item") or {}
+            if item.get("type") == "commandExecution":
+                self.last_activity = f"command exit={item.get('exitCode')}"
+                return self._line(f"✔ {self.last_activity} ({self.commands} commands so far)")
+            return None
+        if method == "turn/diff/updated":
+            n = len((params.get("diff") or "").splitlines())
+            self.last_activity = f"diff {n} lines"
+            return self._line(f"± {self.last_activity}")
+        if method == "turn/completed":
+            turn = params.get("turn") or {}
+            return self._line(f"■ turn {turn.get('status', 'completed')} "
+                              f"({self.commands} commands, {self.files} file changes)")
+        if method == "error":
+            return self._line(f"✖ error: {_error_message(params.get('error') or params)[:160]}")
+        return None
+
+    def heartbeat(self) -> Optional[str]:
+        now = self._clock()
+        if not self.heartbeat_interval or now - self.last_report < self.heartbeat_interval:
+            return None
+        what = f"… still working: {self.stage}"
+        if self.last_activity:
+            what += f" · last: {self.last_activity[:100]}"
+        return self._line(what)
+
+
+def format_thread_row(thread: dict, now: Optional[float] = None) -> str:
+    """One-line thread summary: short id, updated, status, cwd, title."""
+    import datetime as _dt
+    tid = str(thread.get("id", ""))
+    updated = thread.get("updatedAt") or thread.get("createdAt") or 0
+    when = _dt.datetime.fromtimestamp(updated).strftime("%m-%d %H:%M") if updated else "    --:--"
+    status = "archived" if thread.get("archived") else str(
+        (thread.get("status") or {}).get("type") if isinstance(thread.get("status"), dict)
+        else thread.get("status") or "active")
+    title = (thread.get("name") or thread.get("preview") or "").replace("\n", " ")[:80]
+    return f"{tid[:13]}  {when}  {status:<9} {thread.get('cwd', '')}  {title}".rstrip()
