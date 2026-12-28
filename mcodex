@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""mcodex — drive Codex via app-server with live progress + steer/interrupt.
+
+  mcodex run [--cwd DIR] [--effort low|medium|high|xhigh] [--model M]
+             [--sandbox workspace-write|read-only|danger-full-access]
+             [--thread ID] [--events FILE.jsonl] [--timeout SEC] PROMPT...
+
+Progress lines go to stderr as they happen; final answer to stdout.
+While running, lines on stdin control the active turn:
+  /steer <text>   inject guidance mid-turn
+  /interrupt      stop the turn
+(only when stdin is a pipe/file; prompt comes from argv)
+"""
+import argparse
+import json
+import os
+import sys
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from codex_client import CodexAppServer, summarize_event
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="mcodex")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--cwd", default=os.getcwd())
+    r.add_argument("--effort", default=None)
+    r.add_argument("--model", default=None)
+    r.add_argument("--sandbox", default="workspace-write")
+    r.add_argument("--thread", default=None, help="resume this thread id instead of starting new")
+    r.add_argument("--events", default=None, help="append raw notifications as JSONL here")
+    r.add_argument("--timeout", type=float, default=3600)
+    r.add_argument("prompt", nargs="+")
+    args = ap.parse_args()
+
+    events_f = open(args.events, "a") if args.events else None
+    state = {}
+
+    def on_event(method, params):
+        if events_f:
+            events_f.write(json.dumps({"method": method, "params": params}, ensure_ascii=False) + "\n")
+            events_f.flush()
+        line = summarize_event(method, params)
+        if line:
+            print(line, file=sys.stderr, flush=True)
+
+    with CodexAppServer(cwd=args.cwd, sandbox=args.sandbox) as cx:
+        if args.thread:
+            thread_id = cx.thread_resume(args.thread)["thread"]["id"]
+        else:
+            thread_id = cx.thread_start(cwd=args.cwd, model=args.model)["thread"]["id"]
+        print(f"thread={thread_id}", file=sys.stderr, flush=True)
+        turn_id = cx.turn_start(thread_id, " ".join(args.prompt),
+                                effort=args.effort, model=args.model, cwd=args.cwd)
+        state.update(thread_id=thread_id, turn_id=turn_id)
+        print(f"turn={turn_id}", file=sys.stderr, flush=True)
+
+        if not sys.stdin.isatty():
+            def control_loop():
+                for raw in sys.stdin:
+                    raw = raw.strip()
+                    try:
+                        if raw.startswith("/steer "):
+                            cx.steer(thread_id, turn_id, raw[7:])
+                            print("↪ steered", file=sys.stderr, flush=True)
+                        elif raw == "/interrupt":
+                            cx.interrupt(thread_id, turn_id)
+                            print("■ interrupt sent", file=sys.stderr, flush=True)
+                    except Exception as e:
+                        print(f"control error: {e}", file=sys.stderr, flush=True)
+            threading.Thread(target=control_loop, daemon=True).start()
+
+        result = cx.wait_turn(thread_id, turn_id, timeout=args.timeout, on_event=on_event)
+        print(f"status={result.status} notifications={result.notifications} "
+              f"duration_ms={result.duration_ms}", file=sys.stderr, flush=True)
+        if result.final_text:
+            print(result.final_text)
+        return 0 if result.status == "completed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
