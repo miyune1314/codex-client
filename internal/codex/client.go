@@ -39,7 +39,6 @@ func DefaultCodexBin() string {
 	}
 	home, _ := os.UserHomeDir()
 	for _, cand := range []string{
-		filepath.Join(home, "workspace/tools/codex-cli/bin/codex"),
 		filepath.Join(home, ".local/bin/codex"),
 	} {
 		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
