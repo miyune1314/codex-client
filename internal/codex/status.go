@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -80,13 +79,6 @@ func (s *TaskStatus) IsStale(now time.Time) bool {
 		return true
 	}
 	return s.PID > 0 && !pidAlive(s.PID)
-}
-
-func pidAlive(pid int) bool {
-	// Signal 0 performs error checking without delivering a signal.
-	// EPERM means the process exists but is owned by someone else.
-	err := syscall.Kill(pid, 0)
-	return err == nil || err == syscall.EPERM
 }
 
 // StateDir is where task status files live: $MCODEX_STATE_DIR, else
