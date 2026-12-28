@@ -46,7 +46,7 @@ A `codex` binary with `app-server` support, already configured/logged in
 (`~/.codex/config.toml`). The binary is located via, in order:
 
 1. the `CODEX_BIN` environment variable,
-2. `~/workspace/tools/codex-cli/bin/codex` or `~/.local/bin/codex` if present,
+2. `~/.local/bin/codex` if present,
 3. `codex` on `PATH`.
 
 ## CLI
