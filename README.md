@@ -130,6 +130,10 @@ mcodex queue --concurrency 2 --label batch tasks.txt
 mcodex status --running --label batch   # watch them from elsewhere
 ```
 
+If your provider or relay limits you to a single concurrent
+connection, use `--concurrency 1` — tasks then run strictly one
+after another instead of failing against the limit.
+
 ### Timeouts
 
 `--timeout` accepts seconds or a duration (`90s`, `10m`, `1h`). On
