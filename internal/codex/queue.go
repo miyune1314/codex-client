@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,18 +69,33 @@ func ParseQueue(r io.Reader) ([]QueueTask, error) {
 }
 
 // ParseTimeoutValue accepts a Go duration ("90s", "10m"), plain seconds
-// ("600", 600), or a quoted duration ("\"10m\"").
+// ("600", 600), or a quoted duration ("\"10m\""). The value must be
+// positive: zero/negative timeouts used to fall through to the 1h
+// default in WaitTurn, silently ignoring what was asked for.
 func ParseTimeoutValue(v string) (time.Duration, error) {
 	v = strings.Trim(strings.TrimSpace(v), `"`)
 	if v == "" {
 		return 0, fmt.Errorf("empty timeout")
 	}
 	if secs, err := strconv.ParseFloat(v, 64); err == nil {
-		return time.Duration(secs * float64(time.Second)), nil
+		// ParseFloat also accepts NaN/+Inf, and huge values overflow
+		// time.Duration; reject anything that is not a usable timeout.
+		if math.IsNaN(secs) || math.IsInf(secs, 0) ||
+			secs > float64(math.MaxInt64)/float64(time.Second) {
+			return 0, fmt.Errorf("invalid timeout %q (use seconds or e.g. 90s/10m/1h)", v)
+		}
+		d := time.Duration(secs * float64(time.Second))
+		if d <= 0 {
+			return 0, fmt.Errorf("timeout must be positive, got %q", v)
+		}
+		return d, nil
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil {
 		return 0, fmt.Errorf("invalid timeout %q (use seconds or e.g. 90s/10m/1h)", v)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("timeout must be positive, got %q", v)
 	}
 	return d, nil
 }

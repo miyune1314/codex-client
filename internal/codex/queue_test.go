@@ -43,6 +43,17 @@ fix the tests
 	if _, err := ParseTimeoutValue("soon"); err == nil {
 		t.Fatal("invalid timeout should error")
 	}
+	// Non-positive / non-finite timeouts must not silently become the
+	// 1h default.
+	for _, v := range []string{"0", "-5", "0s", "-10m", "NaN", "+Inf", "1e30"} {
+		if _, err := ParseTimeoutValue(v); err == nil {
+			t.Fatalf("ParseTimeoutValue(%q) should error", v)
+		}
+	}
+	if _, err := ParseQueue(strings.NewReader(
+		`{"prompt": "x", "timeout": -5}`)); err == nil {
+		t.Fatal("negative queue timeout should error")
+	}
 }
 
 func TestRunQueueConcurrencyAndRetry(t *testing.T) {
