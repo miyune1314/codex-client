@@ -90,6 +90,35 @@ func TestStatusStale(t *testing.T) {
 	}
 }
 
+func TestStaleElapsedFreezesAtLastUpdate(t *testing.T) {
+	now := time.Now()
+	// Died 3 minutes in, last reported 2h ago: elapsed must stay 3m,
+	// not grow to 2h3m.
+	dead := TaskStatus{State: StateRunning, PID: 999999, Stale: true,
+		StartedAt: now.Add(-2*time.Hour - 3*time.Minute), UpdatedAt: now.Add(-2 * time.Hour)}
+	if got := dead.Elapsed(now); got != 3*time.Minute {
+		t.Fatalf("stale elapsed = %v, want 3m", got)
+	}
+	// Same freeze when Stale was not precomputed but IsStale(now) holds
+	// (silent past staleAfter, pid still alive).
+	silent := TaskStatus{State: StateRunning, PID: os.Getpid(),
+		StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-10 * time.Minute)}
+	if got := silent.Elapsed(now); got != 50*time.Minute {
+		t.Fatalf("silent elapsed = %v, want 50m", got)
+	}
+	// A live running task still counts to now.
+	live := TaskStatus{State: StateRunning, PID: os.Getpid(),
+		StartedAt: now.Add(-time.Minute), UpdatedAt: now}
+	if got := live.Elapsed(now); got != time.Minute {
+		t.Fatalf("live elapsed = %v, want 1m", got)
+	}
+	// Table row for the stale task shows the frozen value.
+	dead.ThreadID = "thread-dead"
+	if row := FormatStatusRow(dead, now); !strings.Contains(row, "stale") || !strings.Contains(row, "03:00") {
+		t.Fatalf("stale row: %q", row)
+	}
+}
+
 func TestFormatStatusTableAlignmentAndHeader(t *testing.T) {
 	now := time.Now()
 	statuses := []TaskStatus{

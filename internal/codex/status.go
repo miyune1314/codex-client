@@ -63,10 +63,15 @@ type TaskStatus struct {
 }
 
 // Elapsed is wall time from start to finish (or to now while running).
+// A stale task freezes at its last update: the owning process is gone or
+// wedged, so counting to now would report hours for a task that died
+// minutes in.
 func (s *TaskStatus) Elapsed(now time.Time) time.Duration {
 	end := now
 	if s.FinishedAt != nil {
 		end = *s.FinishedAt
+	} else if s.Stale || s.IsStale(now) {
+		end = s.UpdatedAt
 	}
 	if end.Before(s.StartedAt) {
 		return 0

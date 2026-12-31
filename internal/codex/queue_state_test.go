@@ -165,4 +165,29 @@ func TestFormatQueueStatus(t *testing.T) {
 	}
 }
 
+func TestFormatQueueStatusStaleFreezesElapsed(t *testing.T) {
+	now := time.Now()
+	// Queue process died 5 minutes in, 2h ago: header elapsed, the
+	// running task's elapsed, and the queued wait all freeze at the
+	// last update instead of counting to now.
+	q := QueueRecord{
+		ID: "queue-dead", PID: 1 << 30, Stale: true,
+		StartedAt: now.Add(-2*time.Hour - 5*time.Minute), UpdatedAt: now.Add(-2 * time.Hour),
+		Concurrency: 1, Tasks: []QueueTaskRecord{
+			{Index: 1, PromptPreview: "was running", State: QueueStateRunning, Attempts: 1,
+				StartedAt: timePtr(now.Add(-2*time.Hour - 4*time.Minute))},
+			{Index: 2, PromptPreview: "never started", State: QueueStateQueued},
+		},
+	}
+	formatted := FormatQueueStatus([]QueueRecord{q}, now)
+	for _, want := range []string{"stale", "elapsed 05:00", "04:00", "wait 05:00"} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("stale queue status missing %q:\n%s", want, formatted)
+		}
+	}
+	if strings.Contains(formatted, "2:05:00") || strings.Contains(formatted, "2:04:00") {
+		t.Fatalf("stale queue elapsed kept counting to now:\n%s", formatted)
+	}
+}
+
 func timePtr(t time.Time) *time.Time { return &t }

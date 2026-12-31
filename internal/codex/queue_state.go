@@ -344,15 +344,17 @@ func FormatQueueStatus(queues []QueueRecord, now time.Time) string {
 			out.WriteByte('\n')
 		}
 		running, queued, done := q.QueueCounts()
+		stale := q.Stale || q.IsStale()
+		// Finished and stale queues freeze at their last update; only a
+		// live queue's elapsed/wait times keep counting to now.
 		elapsedEnd := now
-		if q.IsFinished() {
+		if q.IsFinished() || stale {
 			elapsedEnd = q.UpdatedAt
 		}
 		if elapsedEnd.Before(q.StartedAt) {
 			elapsedEnd = q.StartedAt
 		}
 		state := "active"
-		stale := q.Stale || q.IsStale()
 		if q.IsFinished() {
 			state = "finished"
 		} else if stale {
@@ -389,9 +391,9 @@ func FormatQueueStatus(queues []QueueRecord, now time.Time) string {
 			}
 			elapsed := "-"
 			if task.State == QueueStateQueued {
-				elapsed = "wait " + FormatElapsed(now.Sub(q.StartedAt).Seconds())
+				elapsed = "wait " + FormatElapsed(elapsedEnd.Sub(q.StartedAt).Seconds())
 			} else if task.StartedAt != nil {
-				end := now
+				end := elapsedEnd
 				if task.FinishedAt != nil {
 					end = *task.FinishedAt
 				}
