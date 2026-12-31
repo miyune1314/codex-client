@@ -64,6 +64,8 @@ mcodex thread fork|archive|compact <id>      # manage a thread
 mcodex models | config | skills | mcp        # introspection
 mcodex diff                                  # unified diff vs remote
 mcodex search-files query                    # fuzzy file search
+mcodex status [--running] [--label TAG] [ID|last]  # progress incl. model/effort
+mcodex status --prune [--finished]         # delete stale task records
 mcodex version
 ```
 

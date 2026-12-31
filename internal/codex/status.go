@@ -34,6 +34,10 @@ type TaskStatus struct {
 	TurnID       string      `json:"turnId,omitempty"`
 	PID          int         `json:"pid"`
 	Cwd          string      `json:"cwd,omitempty"`
+	Model        string      `json:"model,omitempty"`    // effective model (flag or config.toml)
+	Effort       string      `json:"effort,omitempty"`   // effective reasoning effort
+	Provider     string      `json:"provider,omitempty"` // model_provider from config.toml
+	BaseURL      string      `json:"baseUrl,omitempty"`  // provider endpoint, credentials stripped
 	Label        string      `json:"label,omitempty"` // prompt/review preview
 	Tags         []string    `json:"tags,omitempty"`  // user labels (--label)
 	Attempts     int         `json:"attempts,omitempty"`
@@ -107,12 +111,38 @@ type statusRecorder struct {
 	now    func() time.Time
 }
 
-func newStatusRecorder(dir, threadID, turnID, cwd, label string, tags []string, attempt int) *statusRecorder {
+// TaskMeta is the effective model configuration recorded with a task.
+type TaskMeta struct {
+	Model    string
+	Effort   string
+	Provider string
+	BaseURL  string
+}
+
+// ResolveTaskMeta fills empty model/effort from config.toml so status
+// always shows what actually ran, not just what was passed on the CLI.
+func ResolveTaskMeta(model, effort string) TaskMeta {
+	cfg := ReadCodexConfig()
+	if model == "" {
+		model = cfg.Model
+	}
+	if effort == "" {
+		effort = cfg.Effort
+	}
+	return TaskMeta{Model: model, Effort: effort, Provider: cfg.Provider, BaseURL: cfg.BaseURL}
+}
+
+func newStatusRecorder(dir, threadID, turnID, cwd, label string, tags []string, attempt int, meta ...TaskMeta) *statusRecorder {
 	if dir == "" {
 		dir = StateDir()
 	}
 	now := time.Now()
+	var m TaskMeta
+	if len(meta) > 0 {
+		m = meta[0]
+	}
 	r := &statusRecorder{dir: dir, now: time.Now, status: TaskStatus{
+		Model: m.Model, Effort: m.Effort, Provider: m.Provider, BaseURL: m.BaseURL,
 		ThreadID: threadID, TurnID: turnID, PID: os.Getpid(),
 		Cwd: cwd, Label: truncate(strings.ReplaceAll(label, "\n", " "), 120),
 		Tags: normaliseTags(tags), Attempts: attempt,
@@ -238,13 +268,7 @@ func FilterStatuses(all []TaskStatus, labels []string, runningOnly bool) []TaskS
 
 func (r *statusRecorder) path() string {
 	// Thread ids are uuid-like; sanitise anyway before using as filename.
-	name := strings.Map(func(c rune) rune {
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
-			return c
-		}
-		return '_'
-	}, r.status.ThreadID)
-	return filepath.Join(r.dir, name+".json")
+	return filepath.Join(r.dir, statusFileBase(r.status.ThreadID)+".json")
 }
 
 func (r *statusRecorder) write() {
@@ -370,6 +394,42 @@ func stateDirOr(dir string) string {
 	return StateDir()
 }
 
+// PruneStatuses deletes status files (plus saved answer/diff) for stale
+// running tasks; with finished=true also completed/failed/interrupted
+// ones. Returns how many tasks were removed.
+func PruneStatuses(dir string, finished bool) (int, error) {
+	if dir == "" {
+		dir = StateDir()
+	}
+	all, err := ListStatuses(dir)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, s := range all {
+		if !s.Stale && !(finished && s.State != StateRunning) {
+			continue
+		}
+		base := filepath.Join(dir, statusFileBase(s.ThreadID))
+		ok := os.Remove(base+".json") == nil
+		_ = os.Remove(base + ".answer.txt")
+		_ = os.Remove(base + ".diff")
+		if ok {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+func statusFileBase(threadID string) string {
+	return strings.Map(func(c rune) rune {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+			return c
+		}
+		return '_'
+	}, threadID)
+}
+
 // FormatStatusRow is a one-line task summary for `mcodex status` lists.
 func FormatStatusRow(s TaskStatus, now time.Time) string {
 	state := s.State
@@ -392,7 +452,14 @@ func FormatStatusRow(s TaskStatus, now time.Time) string {
 	if len(s.Tags) > 0 {
 		tags = " [" + strings.Join(s.Tags, ",") + "]"
 	}
-	return strings.TrimRight(fmt.Sprintf("%s  %-11s [%s]%s%s  %s  %s",
-		short, state, FormatElapsed(s.Elapsed(now).Seconds()), plan, tags,
+	model := ""
+	if s.Model != "" {
+		model = " " + s.Model
+		if s.Effort != "" {
+			model += "/" + s.Effort
+		}
+	}
+	return strings.TrimRight(fmt.Sprintf("%s  %-11s [%s]%s%s%s  %s  %s",
+		short, state, FormatElapsed(s.Elapsed(now).Seconds()), plan, tags, model,
 		truncate(stage, 60), truncate(s.Label, 60)), " ")
 }

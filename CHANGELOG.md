@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0 — 2027-01-01
+
+- **Status shows the effective model.** Every task record now carries
+  `model`, `effort`, `provider`, and the provider `baseUrl`
+  (credentials stripped). `--model`/`--effort` values are recorded;
+  when omitted, the defaults are resolved from `~/.codex/config.toml`
+  (`model`, `model_reasoning_effort`, `model_provider`,
+  `[model_providers.*] base_url`), so `mcodex status` answers "what
+  model is this actually running?" List rows append `model/effort`;
+  `mcodex status <id>` prints model/effort/provider/base_url lines.
+- **Prune stale records.** `mcodex status --prune` deletes stale task
+  records (and their saved answer/diff); `--finished` also removes
+  completed/failed/interrupted ones.
+- Library gains `CodexConfig`/`ReadCodexConfig`/`ParseCodexConfig`/
+  `SanitiseBaseURL`, `TaskMeta`/`ResolveTaskMeta`, `PruneStatuses`,
+  and `Model`/`Effort` on `WaitOptions`/`TaskStatus`.
+
 ## 1.2.0 — 2026-12-29
 
 - **Labels + parallel view.** `run`/`review`/`queue` accept repeatable

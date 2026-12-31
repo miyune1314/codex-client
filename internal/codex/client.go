@@ -29,7 +29,7 @@ import (
 )
 
 // Version is reported to the app-server in clientInfo.
-const Version = "1.2.0"
+const Version = "1.3.0"
 
 // DefaultCodexBin locates the codex binary: CODEX_BIN env, then known
 // install locations, then `codex` on PATH.
@@ -595,6 +595,8 @@ type WaitOptions struct {
 	Tags          []string // user labels for `mcodex status --label` filtering
 	Attempt       int      // queue attempt number recorded in status (0/1 = first)
 	Cwd           string   // recorded in the status file
+	Model         string   // effective model recorded in status ("" = config.toml default)
+	Effort        string   // effective reasoning effort recorded in status
 }
 
 // RunReview runs a review on a fresh thread, blocking. The review thread is
@@ -764,7 +766,7 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 	tracker := NewProgressTracker(heartbeat)
 	var recorder *statusRecorder
 	if !opts.DisableStatus {
-		recorder = newStatusRecorder(opts.StatusDir, threadID, turnID, opts.Cwd, opts.Label, opts.Tags, opts.Attempt)
+		recorder = newStatusRecorder(opts.StatusDir, threadID, turnID, opts.Cwd, opts.Label, opts.Tags, opts.Attempt, ResolveTaskMeta(opts.Model, opts.Effort))
 	}
 	var agentText []string
 	var items []any

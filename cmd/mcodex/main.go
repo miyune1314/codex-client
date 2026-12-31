@@ -39,6 +39,7 @@ const usage = `mcodex — drive Codex via app-server with live progress + steer/
   mcodex review [--cwd DIR] [--base BRANCH | --commit SHA | --instructions TEXT]
   mcodex status [--json] [--limit N] [--label TAG]... [--running]
              [THREAD_ID|PREFIX|last]
+  mcodex status --prune [--finished]   # delete stale (and finished) task records
   mcodex threads [--cwd DIR] [--search TEXT] [--limit N] [--archived]
   mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME
   mcodex models | usage | limits | config | skills | mcp
@@ -85,6 +86,8 @@ func statusCmd(args []string) int {
 	jsonOut := fs.Bool("json", false, "")
 	limit := fs.Int("limit", 10, "")
 	running := fs.Bool("running", false, "")
+	prune := fs.Bool("prune", false, "")
+	finished := fs.Bool("finished", false, "")
 	var labels labelList
 	fs.Var(&labels, "label", "")
 	// Accept flags after the positional ref too (`status last --json`):
@@ -101,6 +104,15 @@ func statusCmd(args []string) int {
 		args = fs.Args()[1:]
 	}
 	now := time.Now()
+	if *prune {
+		n, err := codex.PruneStatuses("", *finished)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcodex status --prune:", err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "pruned %d task record(s)\n", n)
+		return 0
+	}
 	if len(positional) > 0 {
 		ref := positional[0]
 		s, err := codex.ResolveStatus("", ref)
@@ -131,6 +143,18 @@ func statusCmd(args []string) int {
 			fmt.Printf("last     %s\n", s.LastActivity)
 		}
 		fmt.Printf("counts   %d commands, %d file changes\n", s.Commands, s.Files)
+		if s.Model != "" {
+			fmt.Printf("model    %s\n", s.Model)
+		}
+		if s.Effort != "" {
+			fmt.Printf("effort   %s\n", s.Effort)
+		}
+		if s.Provider != "" {
+			fmt.Printf("provider %s\n", s.Provider)
+		}
+		if s.BaseURL != "" {
+			fmt.Printf("base_url %s\n", s.BaseURL)
+		}
 		if s.Label != "" {
 			fmt.Printf("task     %s\n", s.Label)
 		}
@@ -274,7 +298,7 @@ func queueCmd(args []string) int {
 		return cx.WaitTurn(tid, turn, codex.WaitOptions{
 			Timeout: to, OnProgress: progress, Heartbeat: hb,
 			Label: task.Prompt, Tags: append(append([]string{}, labels...), task.Tags...),
-			Attempt: attempt, Cwd: cwd})
+			Attempt: attempt, Cwd: cwd, Model: *model, Effort: *effort})
 	}, func(r codex.QueueResult) {
 		status := "failed"
 		if r.OK() {
@@ -485,6 +509,8 @@ func run(args []string) int {
 		return 2
 	}
 	waitOpts := codex.WaitOptions{
+		Model:      *model,
+		Effort:     *effort,
 		Timeout:    timeoutDur,
 		Tags:       labels,
 		OnEvent:    eventsHandler(*events),
