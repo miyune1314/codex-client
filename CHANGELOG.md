@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Invalid invocations fail fast.** Unknown commands, a bad `--timeout`,
+  a missing prompt/query/thread action, and a non-finite `--heartbeat`
+  are now rejected with a usage error (exit 2) before the app-server is
+  launched, instead of spawning codex first — or, when codex cannot
+  launch, being masked as a connection failure.
+
 ## 1.4.0 — 2027-01-01
 
 - **Queue progress is persisted and visible.** Queue task state, attempts,

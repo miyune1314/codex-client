@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -283,6 +284,10 @@ func queueCmd(args []string) int {
 	timeoutDur, err := codex.ParseTimeoutValue(*timeout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mcodex queue:", err)
+		return 2
+	}
+	if math.IsNaN(*heartbeat) || math.IsInf(*heartbeat, 0) {
+		fmt.Fprintln(os.Stderr, "mcodex queue: --heartbeat must be a finite number of seconds")
 		return 2
 	}
 	f, err := os.Open(fs.Arg(0))
@@ -586,17 +591,55 @@ func run(args []string) int {
 		cwd = wd
 	}
 
-	cx := codex.New(codex.Options{Cwd: cwd, Sandbox: *sandbox})
-	if _, err := cx.Start(); err != nil {
-		return fail(err)
+	// Validate the invocation before launching the app-server, so a
+	// usage error is reported as one (exit 2) instead of spawning
+	// codex first — or, when codex cannot launch, being masked as a
+	// connection failure.
+	switch cmd {
+	case "run", "review", "threads", "thread", "diff", "search-files",
+		"models", "usage", "limits", "config", "skills", "mcp":
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		return 2
 	}
-	defer cx.Close()
-
 	timeoutDur, err := codex.ParseTimeoutValue(*timeout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mcodex:", err)
 		return 2
 	}
+	if math.IsNaN(*heartbeat) || math.IsInf(*heartbeat, 0) {
+		fmt.Fprintln(os.Stderr, "mcodex: --heartbeat must be a finite number of seconds")
+		return 2
+	}
+	switch cmd {
+	case "run":
+		if len(positional) == 0 {
+			fmt.Fprintln(os.Stderr, "mcodex run: prompt required")
+			return 2
+		}
+	case "search-files":
+		if len(positional) == 0 {
+			fmt.Fprintln(os.Stderr, "mcodex search-files: query required")
+			return 2
+		}
+	case "thread":
+		if len(positional) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME")
+			return 2
+		}
+		switch positional[0] {
+		case "show", "fork", "archive", "unarchive", "compact", "name":
+		default:
+			fmt.Fprintln(os.Stderr, "mcodex thread: unknown action", positional[0])
+			return 2
+		}
+	}
+
+	cx := codex.New(codex.Options{Cwd: cwd, Sandbox: *sandbox})
+	if _, err := cx.Start(); err != nil {
+		return fail(err)
+	}
+	defer cx.Close()
 	waitOpts := codex.WaitOptions{
 		Model:      *model,
 		Effort:     *effort,
@@ -612,10 +655,6 @@ func run(args []string) int {
 
 	switch cmd {
 	case "run":
-		if len(positional) == 0 {
-			fmt.Fprintln(os.Stderr, "mcodex run: prompt required")
-			return 2
-		}
 		var tid string
 		if *threadRef != "" {
 			id, err := cx.ResolveThread(*threadRef, *cwdFlag)
@@ -699,10 +738,6 @@ func run(args []string) int {
 		return 0
 
 	case "thread":
-		if len(positional) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME")
-			return 2
-		}
 		action, id := positional[0], positional[1]
 		rid, err := cx.ResolveThread(id, "")
 		if err != nil {
@@ -747,10 +782,6 @@ func run(args []string) int {
 		return 0
 
 	case "search-files":
-		if len(positional) == 0 {
-			fmt.Fprintln(os.Stderr, "mcodex search-files: query required")
-			return 2
-		}
 		resp, err := cx.FuzzyFileSearch(positional[0], []string{*cwdFlag})
 		if err != nil {
 			return fail(err)
