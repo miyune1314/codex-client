@@ -38,8 +38,8 @@ type TaskStatus struct {
 	Effort       string      `json:"effort,omitempty"`   // effective reasoning effort
 	Provider     string      `json:"provider,omitempty"` // model_provider from config.toml
 	BaseURL      string      `json:"baseUrl,omitempty"`  // provider endpoint, credentials stripped
-	Label        string      `json:"label,omitempty"` // prompt/review preview
-	Tags         []string    `json:"tags,omitempty"`  // user labels (--label)
+	Label        string      `json:"label,omitempty"`    // prompt/review preview
+	Tags         []string    `json:"tags,omitempty"`     // user labels (--label)
 	Attempts     int         `json:"attempts,omitempty"`
 	TimedOut     bool        `json:"timedOut,omitempty"`
 	AnswerPath   string      `json:"answerPath,omitempty"`
@@ -301,6 +301,14 @@ func pruneStatusDir(dir string) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var status TaskStatus
+		if json.Unmarshal(b, &status) != nil || status.ThreadID == "" {
+			continue
+		}
 		if info, err := e.Info(); err == nil {
 			files = append(files, f{e.Name(), info.ModTime()})
 		}
@@ -430,36 +438,96 @@ func statusFileBase(threadID string) string {
 	}, threadID)
 }
 
-// FormatStatusRow is a one-line task summary for `mcodex status` lists.
-func FormatStatusRow(s TaskStatus, now time.Time) string {
+var statusTableHeaders = []string{"ID", "STATE", "ELAPSED", "LABEL / TAGS", "MODEL / EFFORT", "STAGE", "PROMPT PREVIEW"}
+
+func statusDisplayCells(s TaskStatus, now time.Time) []string {
 	state := s.State
 	if s.Stale {
 		state = "stale"
 	}
-	short := s.ThreadID
-	if len([]rune(short)) > 13 {
-		short = string([]rune(short)[:13])
+	id := truncate(s.ThreadID, 13)
+	tags := "-"
+	if len(s.Tags) > 0 {
+		tags = "[" + strings.Join(s.Tags, ",") + "]"
 	}
-	plan := ""
-	if s.PlanTotal > 0 {
-		plan = fmt.Sprintf(" plan %d/%d", s.PlanDone, s.PlanTotal)
+	model := "-"
+	if s.Model != "" && s.Effort != "" {
+		model = s.Model + "/" + s.Effort
+	} else if s.Model != "" {
+		model = s.Model
+	} else if s.Effort != "" {
+		model = "- / " + s.Effort
 	}
 	stage := s.Stage
 	if stage == "" {
 		stage = s.LastActivity
 	}
-	tags := ""
-	if len(s.Tags) > 0 {
-		tags = " [" + strings.Join(s.Tags, ",") + "]"
+	if s.PlanTotal > 0 {
+		if stage != "" {
+			stage += " · "
+		}
+		stage += fmt.Sprintf("plan %d/%d", s.PlanDone, s.PlanTotal)
 	}
-	model := ""
-	if s.Model != "" {
-		model = " " + s.Model
-		if s.Effort != "" {
-			model += "/" + s.Effort
+	if stage == "" {
+		stage = "-"
+	}
+	prompt := strings.Join(strings.Fields(s.Label), " ")
+	if prompt == "" {
+		prompt = "-"
+	}
+	return []string{id, state, FormatElapsed(s.Elapsed(now).Seconds()),
+		truncate(tags, 40), truncate(model, 32), truncate(stage, 48), truncate(prompt, 60)}
+}
+
+// FormatStatusTable renders a header and aligned task rows for `mcodex status`.
+func FormatStatusTable(statuses []TaskStatus, now time.Time) string {
+	widths := make([]int, len(statusTableHeaders))
+	for i, header := range statusTableHeaders {
+		widths[i] = len([]rune(header))
+	}
+	rows := make([][]string, len(statuses))
+	for i, status := range statuses {
+		rows[i] = statusDisplayCells(status, now)
+		for column, value := range rows[i] {
+			if width := len([]rune(value)); width > widths[column] {
+				widths[column] = width
+			}
 		}
 	}
-	return strings.TrimRight(fmt.Sprintf("%s  %-11s [%s]%s%s%s  %s  %s",
-		short, state, FormatElapsed(s.Elapsed(now).Seconds()), plan, tags, model,
-		truncate(stage, 60), truncate(s.Label, 60)), " ")
+	var out strings.Builder
+	write := func(row []string) {
+		for i, cell := range row {
+			if i > 0 {
+				out.WriteString("  ")
+			}
+			fmt.Fprintf(&out, "%-*s", widths[i], cell)
+		}
+		out.WriteByte('\n')
+	}
+	write(statusTableHeaders)
+	for _, row := range rows {
+		write(row)
+	}
+	return strings.TrimRight(out.String(), "\n")
+}
+
+// FormatStatusRow is a one-line task summary for callers that need one row.
+// The CLI uses FormatStatusTable so widths are computed across all rows.
+func FormatStatusRow(s TaskStatus, now time.Time) string {
+	return strings.TrimRight(formatOneStatusRow(statusDisplayCells(s, now)), " ")
+}
+
+func formatOneStatusRow(row []string) string {
+	widths := make([]int, len(statusTableHeaders))
+	for i, header := range statusTableHeaders {
+		widths[i] = len([]rune(header))
+	}
+	var out strings.Builder
+	for i, cell := range row {
+		if i > 0 {
+			out.WriteString("  ")
+		}
+		fmt.Fprintf(&out, "%-*s", widths[i], cell)
+	}
+	return out.String()
 }

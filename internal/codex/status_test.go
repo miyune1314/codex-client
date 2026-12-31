@@ -1,7 +1,9 @@
 package codex
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +87,46 @@ func TestStatusStale(t *testing.T) {
 	done.State = StateCompleted
 	if done.IsStale(now) {
 		t.Fatal("completed task is never stale")
+	}
+}
+
+func TestFormatStatusTableAlignmentAndHeader(t *testing.T) {
+	now := time.Now()
+	statuses := []TaskStatus{
+		{ThreadID: "short-id", State: StateRunning, StartedAt: now.Add(-time.Minute), UpdatedAt: now,
+			Label: "simple prompt", Stage: "reading files"},
+		{ThreadID: "thread-with-long-id", State: StateCompleted, StartedAt: now.Add(-2 * time.Minute),
+			UpdatedAt: now, Model: "gpt-5.2", Effort: "high", Tags: []string{"ci", "docs"}, Label: "another prompt"},
+	}
+	table := FormatStatusTable(statuses, now)
+	lines := strings.Split(table, "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], "ID") || !strings.Contains(lines[0], "PROMPT PREVIEW") {
+		t.Fatalf("status table header/rows:\n%s", table)
+	}
+	if strings.Index(lines[0], "STATE") != strings.Index(lines[1], "running") ||
+		strings.Index(lines[0], "PROMPT PREVIEW") != strings.Index(lines[1], "simple prompt") {
+		t.Fatalf("status columns do not align:\n%s", table)
+	}
+	if !strings.Contains(lines[1], "-") || !strings.Contains(lines[2], "[ci,docs]") || !strings.Contains(lines[2], "gpt-5.2/high") {
+		t.Fatalf("status placeholders or metadata missing:\n%s", table)
+	}
+}
+
+func TestPruneStatusRetentionKeepsQueueFiles(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < maxStatusFiles+1; i++ {
+		name := filepath.Join(dir, fmt.Sprintf("queue-test-%02d.json", i))
+		if err := os.WriteFile(name, []byte(fmt.Sprintf(`{"id":"test-%02d","pid":1,"tasks":[{"index":1,"promptPreview":"waiting","state":"queued"}]}`, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneStatusDir(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != maxStatusFiles+1 {
+		t.Fatalf("queue files removed by task retention: found %d, want %d", len(entries), maxStatusFiles+1)
 	}
 }
 

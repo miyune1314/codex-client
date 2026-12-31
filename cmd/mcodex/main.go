@@ -36,10 +36,11 @@ const usage = `mcodex — drive Codex via app-server with live progress + steer/
              [--events F.jsonl] [--diff-out F] [--json] PROMPT...
   mcodex queue [--concurrency N] [--cwd DIR] [--label TAG]...
              [--timeout 10m] FILE   # one prompt per line, or JSON lines
+  mcodex queue --status [--json]    # inspect saved queue runs
   mcodex review [--cwd DIR] [--base BRANCH | --commit SHA | --instructions TEXT]
   mcodex status [--json] [--limit N] [--label TAG]... [--running]
              [THREAD_ID|PREFIX|last]
-  mcodex status --prune [--finished]   # delete stale (and finished) task records
+  mcodex status --prune [--finished]   # delete stale (and finished) task/queue records
   mcodex threads [--cwd DIR] [--search TEXT] [--limit N] [--archived]
   mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME
   mcodex models | usage | limits | config | skills | mcp
@@ -110,7 +111,12 @@ func statusCmd(args []string) int {
 			fmt.Fprintln(os.Stderr, "mcodex status --prune:", err)
 			return 1
 		}
-		fmt.Fprintf(os.Stderr, "pruned %d task record(s)\n", n)
+		queuesRemoved, err := codex.PruneQueueStates("", *finished)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcodex status --prune:", err)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "pruned %d task record(s), %d queue record(s)\n", n, queuesRemoved)
 		return 0
 	}
 	if len(positional) > 0 {
@@ -203,6 +209,18 @@ func statusCmd(args []string) int {
 		printJSON(all, 1<<20)
 		return 0
 	}
+	queues, err := codex.ListQueues("")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex status:", err)
+		return 1
+	}
+	queueSummary := codex.FormatActiveQueueSummary(queues)
+	if len(queueSummary) > 0 {
+		fmt.Println("active queues:")
+		for _, line := range queueSummary {
+			fmt.Println(line)
+		}
+	}
 	if len(all) == 0 {
 		fmt.Fprintf(os.Stderr, "no mcodex tasks recorded yet (state dir: %s)\n", codex.StateDir())
 		return 0
@@ -214,9 +232,7 @@ func statusCmd(args []string) int {
 		}
 	}
 	fmt.Fprintf(os.Stderr, "%d task(s), %d running\n", len(all), runningCount)
-	for _, s := range all {
-		fmt.Println(codex.FormatStatusRow(s, now))
-	}
+	fmt.Println(codex.FormatStatusTable(all, now))
 	fmt.Fprintln(os.Stderr, `detail: mcodex status <short-id|last>`)
 	return 0
 }
@@ -226,6 +242,8 @@ func statusCmd(args []string) int {
 func queueCmd(args []string) int {
 	fs := flag.NewFlagSet("queue", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	status := fs.Bool("status", false, "")
+	jsonOut := fs.Bool("json", false, "")
 	concurrency := fs.Int("concurrency", 2, "")
 	cwdFlag := fs.String("cwd", "", "")
 	effort := fs.String("effort", "", "")
@@ -237,6 +255,26 @@ func queueCmd(args []string) int {
 	fs.Var(&labels, "label", "")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *status {
+		if fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "usage: mcodex queue --status [--json]")
+			return 2
+		}
+		queues, err := codex.ListQueues("")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "mcodex queue --status:", err)
+			return 1
+		}
+		if *jsonOut {
+			if queues == nil {
+				queues = []codex.QueueRecord{}
+			}
+			printJSON(queues, 1<<20)
+		} else {
+			fmt.Println(codex.FormatQueueStatus(queues, time.Now()))
+		}
+		return 0
 	}
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: mcodex queue [--concurrency N] [--cwd DIR] [--label TAG]... [--timeout 10m] FILE")
@@ -263,8 +301,21 @@ func queueCmd(args []string) int {
 		return 1
 	}
 	wd, _ := os.Getwd()
-	fmt.Fprintf(os.Stderr, "queue: %d task(s), concurrency %d\n", len(tasks), *concurrency)
-	results := codex.RunQueue(tasks, *concurrency, func(task codex.QueueTask, attempt int) (*codex.TurnResult, error) {
+	queueCwd := *cwdFlag
+	if queueCwd == "" {
+		queueCwd = wd
+	}
+	queueConcurrency := *concurrency
+	if queueConcurrency < 1 {
+		queueConcurrency = 1
+	}
+	recorder, err := codex.NewQueueStateRecorder("", queueConcurrency, queueCwd, labels, tasks)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex queue: cannot persist queue state:", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "queue %s: %d task(s), concurrency %d\n", recorder.Snapshot().ID, len(tasks), queueConcurrency)
+	results := codex.RunQueueTracked(tasks, queueConcurrency, func(task codex.QueueTask, attempt int, onThreadID func(string)) (*codex.TurnResult, error) {
 		cwd := task.Cwd
 		if cwd == "" {
 			cwd = *cwdFlag
@@ -282,6 +333,7 @@ func queueCmd(args []string) int {
 			return nil, err
 		}
 		tid := threadID(resp)
+		onThreadID(tid)
 		turn, err := cx.TurnStart(tid, task.Prompt, codex.TurnOptions{
 			Effort: *effort, Model: *model, Cwd: cwd})
 		if err != nil {
@@ -299,15 +351,34 @@ func queueCmd(args []string) int {
 			Timeout: to, OnProgress: progress, Heartbeat: hb,
 			Label: task.Prompt, Tags: append(append([]string{}, labels...), task.Tags...),
 			Attempt: attempt, Cwd: cwd, Model: *model, Effort: *effort})
-	}, func(r codex.QueueResult) {
-		status := "failed"
-		if r.OK() {
-			status = "completed"
-		} else if r.Result != nil && r.Result.TimedOut {
-			status = "timed out"
+	}, func(transition codex.QueueTransition) {
+		recorder.Transition(transition)
+		if transition.State == codex.QueueStateRunning && transition.ThreadID != "" {
+			return
 		}
-		fmt.Fprintf(os.Stderr, "queue [%d/%d] %s (attempts %d): %s\n",
-			r.Index+1, len(tasks), status, r.Attempts, truncateLine(r.Task.Prompt, 80))
+		q := recorder.Snapshot()
+		running, queued, done := q.QueueCounts()
+		switch transition.State {
+		case codex.QueueStateQueued:
+			position, _ := q.PositionInQueue(transition.Index + 1)
+			p := position.Completions
+			if p < 1 {
+				p = position.Order
+			}
+			fmt.Fprintf(os.Stderr, "[queue] #%d queued (position %d, concurrency %d)\n", transition.Index+1, p, queueConcurrency)
+		case codex.QueueStateRunning:
+			fmt.Fprintf(os.Stderr, "[queue] #%d running (%d/%d done, %d running, %d queued)\n",
+				transition.Index+1, done, len(tasks), running, queued)
+		case codex.QueueStateRetrying:
+			fmt.Fprintf(os.Stderr, "[queue] #%d retrying (attempt %d)\n", transition.Index+1, transition.Attempts)
+		case codex.QueueStateCompleted, codex.QueueStateFailed:
+			duration := time.Duration(0)
+			if transition.StartedAt != nil && transition.FinishedAt != nil {
+				duration = transition.FinishedAt.Sub(*transition.StartedAt)
+			}
+			fmt.Fprintf(os.Stderr, "[queue] #%d %s in %s (attempt %d)\n",
+				transition.Index+1, transition.State, formatQueueDuration(duration), transition.Attempts)
+		}
 	})
 	failed := 0
 	for _, r := range results {
@@ -322,10 +393,28 @@ func queueCmd(args []string) int {
 		}
 	}
 	fmt.Fprintf(os.Stderr, "queue done: %d/%d completed\n", len(tasks)-failed, len(tasks))
+	if err := recorder.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "mcodex queue: queue state write failed:", err)
+		return 1
+	}
 	if failed > 0 {
 		return 1
 	}
 	return 0
+}
+
+func formatQueueDuration(d time.Duration) string {
+	seconds := int64(d.Round(time.Second).Seconds())
+	if seconds < 0 {
+		seconds = 0
+	}
+	if seconds >= 3600 {
+		return fmt.Sprintf("%dh%02dm%02ds", seconds/3600, seconds/60%60, seconds%60)
+	}
+	if seconds >= 60 {
+		return fmt.Sprintf("%dm%02ds", seconds/60, seconds%60)
+	}
+	return fmt.Sprintf("%ds", seconds)
 }
 
 func truncateLine(s string, n int) string {

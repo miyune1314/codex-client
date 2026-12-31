@@ -101,37 +101,122 @@ func (r QueueResult) OK() bool {
 // QueueRunner runs one task attempt (attempt starts at 1).
 type QueueRunner func(task QueueTask, attempt int) (*TurnResult, error)
 
+// QueueAttemptRunner runs one attempt and can report the thread id as soon
+// as it becomes available. The callback may be called before the attempt
+// finishes and is useful for durable queue progress.
+type QueueAttemptRunner func(task QueueTask, attempt int, onThreadID func(string)) (*TurnResult, error)
+
+// Queue task states used by QueueTransition.
+const (
+	QueueStateQueued    = "queued"
+	QueueStateRunning   = "running"
+	QueueStateRetrying  = "retrying"
+	QueueStateCompleted = "completed"
+	QueueStateFailed    = "failed"
+)
+
+// QueueTransition describes one task state change. Index is zero-based, like
+// QueueResult.Index. StartedAt and FinishedAt are set when known.
+type QueueTransition struct {
+	Index      int        `json:"index"`
+	State      string     `json:"state"`
+	Attempts   int        `json:"attempts,omitempty"`
+	ThreadID   string     `json:"threadId,omitempty"`
+	StartedAt  *time.Time `json:"startedAt,omitempty"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
 // RunQueue runs tasks with at most concurrency in flight (<=0 means 1).
 // A failed task (error, non-completed status, or timeout) is retried
 // once; Attempts records how many tries it took. Results keep input
 // order. onDone, if set, fires as each task finishes (any goroutine).
 func RunQueue(tasks []QueueTask, concurrency int, run QueueRunner, onDone func(QueueResult)) []QueueResult {
+	return runQueueTracked(tasks, concurrency, func(task QueueTask, attempt int, _ func(string)) (*TurnResult, error) {
+		return run(task, attempt)
+	}, onDone, nil)
+}
+
+// RunQueueTracked executes tasks in input order with at most concurrency
+// attempts active at once. Failed attempts are retried once. onTransition is
+// called for the queued, running, retry, thread-id, and terminal transitions.
+// The returned result slice remains in input order.
+func RunQueueTracked(tasks []QueueTask, concurrency int, run QueueAttemptRunner, onTransition func(QueueTransition)) []QueueResult {
+	return runQueueTracked(tasks, concurrency, run, nil, onTransition)
+}
+
+// runQueueTracked shares the worker implementation between the tracked API
+// and RunQueue's result-bearing completion callback.
+func runQueueTracked(tasks []QueueTask, concurrency int, run QueueAttemptRunner, onDone func(QueueResult), onTransition func(QueueTransition)) []QueueResult {
 	if concurrency <= 0 {
 		concurrency = 1
 	}
 	results := make([]QueueResult, len(tasks))
-	sem := make(chan struct{}, concurrency)
+	for i := range tasks {
+		if onTransition != nil {
+			onTransition(QueueTransition{Index: i, State: QueueStateQueued})
+		}
+	}
+	work := make(chan int)
 	var wg sync.WaitGroup
-	for i, task := range tasks {
+	workers := concurrency
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+	for worker := 0; worker < workers; worker++ {
 		wg.Add(1)
-		go func(i int, task QueueTask) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			res := QueueResult{Index: i, Task: task}
-			for attempt := 1; attempt <= 2; attempt++ {
-				res.Attempts = attempt
-				res.Result, res.Err = run(task, attempt)
+			for i := range work {
+				task := tasks[i]
+				res := QueueResult{Index: i, Task: task}
+				startedAt := time.Now()
+				var threadID string
+				for attempt := 1; attempt <= 2; attempt++ {
+					res.Attempts = attempt
+					if onTransition != nil {
+						state := QueueStateRunning
+						if attempt > 1 {
+							state = QueueStateRetrying
+							threadID = ""
+						}
+						onTransition(QueueTransition{Index: i, State: state,
+							Attempts: attempt, ThreadID: threadID, StartedAt: &startedAt})
+					}
+					currentAttempt := attempt
+					res.Result, res.Err = run(task, currentAttempt, func(id string) {
+						threadID = id
+						if onTransition != nil {
+							onTransition(QueueTransition{Index: i, State: QueueStateRunning,
+								Attempts: currentAttempt, ThreadID: id, StartedAt: &startedAt})
+						}
+					})
+					if res.Result != nil && res.Result.ThreadID != "" {
+						threadID = res.Result.ThreadID
+					}
+					if res.OK() {
+						break
+					}
+				}
+				results[i] = res
+				finishedAt := time.Now()
+				state := QueueStateFailed
 				if res.OK() {
-					break
+					state = QueueStateCompleted
+				}
+				if onTransition != nil {
+					onTransition(QueueTransition{Index: i, State: state, Attempts: res.Attempts,
+						ThreadID: threadID, StartedAt: &startedAt, FinishedAt: &finishedAt})
+				}
+				if onDone != nil {
+					onDone(res)
 				}
 			}
-			results[i] = res
-			if onDone != nil {
-				onDone(res)
-			}
-		}(i, task)
+		}()
 	}
+	for i := range tasks {
+		work <- i
+	}
+	close(work)
 	wg.Wait()
 	return results
 }

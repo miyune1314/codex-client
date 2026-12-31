@@ -65,7 +65,8 @@ mcodex models | config | skills | mcp        # introspection
 mcodex diff                                  # unified diff vs remote
 mcodex search-files query                    # fuzzy file search
 mcodex status [--running] [--label TAG] [ID|last]  # progress incl. model/effort
-mcodex status --prune [--finished]         # delete stale task records
+mcodex status --prune [--finished]         # delete stale task and queue records
+mcodex queue --status [--json]             # inspect saved queue runs
 mcodex version
 ```
 
@@ -96,10 +97,11 @@ app-server — so a supervising process or agent can poll a running task
 at any time:
 
 ```bash
-mcodex status                 # recent tasks: state, elapsed, plan, stage
+mcodex status                 # recent tasks: state, elapsed, model, stage
 mcodex status last            # detail: stage, counts, milestones
 mcodex status a1b2c3 --json   # machine-readable, by short id
-# a1b2c3d4e5f6  running     [03:12] plan 2/4  run tests  fix the failing tests
+# ID             STATE      ELAPSED  LABEL / TAGS  MODEL / EFFORT  STAGE  PROMPT PREVIEW
+# a1b2c3d4e5f6  running    03:12    [ci]          gpt-5.2/xhigh   tests  fix the failing tests
 ```
 
 A task still marked `running` whose process died or stopped reporting
@@ -130,7 +132,17 @@ fix the failing tests
 EOF
 mcodex queue --concurrency 2 --label batch tasks.txt
 mcodex status --running --label batch   # watch them from elsewhere
+mcodex queue --status                   # queue/task positions and estimates
+mcodex queue --status --json            # machine-readable queue records
 ```
+
+Each queue run is saved in the state directory beside task status files.
+`queue --status` lists active and recent finished runs, including task state,
+attempt count, thread id, elapsed or estimated wait, tags, and prompt preview.
+Queued rows show their order and estimated completions before starting. A
+queue owned by a process that has exited is marked stale. `status --prune`
+removes stale queue files; `status --prune --finished` also removes completed
+queue records.
 
 If your provider or relay limits you to a single concurrent
 connection, use `--concurrency 1` — tasks then run strictly one

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.0 — 2027-01-01
+
+- **Queue progress is persisted and visible.** Queue task state, attempts,
+  thread ids, tags, and timestamps are saved atomically beside task status
+  files. `mcodex queue --status [--json]` shows active and recent queues,
+  task positions, and estimated waits; `mcodex status` summarizes active
+  queues, and `status --prune` removes stale queues (`--finished` also
+  removes completed queue records). Live queue transitions are printed to
+  stderr.
+- **Status rows align.** List output now computes column widths and includes
+  a header, with stable placeholders when labels or model details are absent.
+- Library adds queue state records, load/list, pruning, position estimates,
+  and pure queue/status formatters. Version is now 1.4.0.
+
 ## 1.3.0 — 2027-01-01
 
 - **Status shows the effective model.** Every task record now carries

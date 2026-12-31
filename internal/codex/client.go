@@ -29,7 +29,7 @@ import (
 )
 
 // Version is reported to the app-server in clientInfo.
-const Version = "1.3.0"
+const Version = "1.4.0"
 
 // DefaultCodexBin locates the codex binary: CODEX_BIN env, then known
 // install locations, then `codex` on PATH.
