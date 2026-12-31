@@ -72,4 +72,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" mcodex-* checksums.txt \
             --repo "$GITHUB_REPOSITORY" \
             --title "mcodex $GITHUB_REF_NAME" \
-            --generate-notes
+            --generate-notes \
+          || gh release upload "$GITHUB_REF_NAME" mcodex-* checksums.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
