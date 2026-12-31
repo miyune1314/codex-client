@@ -106,6 +106,39 @@ func TestFakeProtocolSteerInterrupt(t *testing.T) {
 	}
 }
 
+// Close leaves the old session's __eof__ queued; a restarted client must
+// not let that stale marker kill the new session's first WaitTurn.
+func TestClientRestartAfterClose(t *testing.T) {
+	cx := fakeClient(t)
+	cx.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(cx.notifs) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(cx.notifs) == 0 {
+		t.Fatal("expected queued __eof__ from closed session")
+	}
+	if _, err := cx.Start(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := cx.ThreadStart("", "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid := threadIDOf(resp)
+	turn, err := cx.ReviewStart(tid, ReviewTarget{BaseBranch: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := cx.WaitTurn(tid, turn, WaitOptions{Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("WaitTurn after restart: %v", err)
+	}
+	if res.Status != "completed" {
+		t.Fatalf("unexpected result after restart: %+v", res)
+	}
+}
+
 func TestResolveThreadAndReview(t *testing.T) {
 	cx := fakeClient(t)
 	list, err := cx.ThreadList(5, "", "", nil, nil)

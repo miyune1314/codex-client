@@ -178,8 +178,15 @@ func (c *Client) Start() (map[string]any, error) {
 	c.cmd = cmd
 	c.stdin = bufio.NewWriter(stdin)
 	c.closer = stdin.Close
+	// Fresh notification channel per session: a previous session's
+	// queued __eof__/notifications must not leak into this one when
+	// the client is restarted after Close. Under mu: the old
+	// session's readLoop compares c.notifs in its EOF handler.
+	c.mu.Lock()
+	c.notifs = make(chan Notification, 1024)
+	c.mu.Unlock()
 	go c.drainStderr(stderr)
-	go c.readLoop(stdout)
+	go c.readLoop(stdout, c.notifs)
 
 	res, err := c.Request("initialize", map[string]any{
 		"clientInfo":   map[string]any{"name": "miyune-codex-client", "title": "Miyune Codex Client", "version": Version},
@@ -296,7 +303,10 @@ func (c *Client) drainStderr(r interface{ Read([]byte) (int, error) }) {
 	}
 }
 
-func (c *Client) readLoop(r interface{ Read([]byte) (int, error) }) {
+// readLoop pumps one app-server session's stdout. notifs is that
+// session's channel, captured so a restarted client's new session is
+// never fed this session's notifications or __eof__.
+func (c *Client) readLoop(r interface{ Read([]byte) (int, error) }, notifs chan Notification) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -318,7 +328,7 @@ func (c *Client) readLoop(r interface{ Read([]byte) (int, error) }) {
 			if params == nil {
 				params = map[string]any{}
 			}
-			c.notifs <- Notification{Method: method, Params: params}
+			notifs <- Notification{Method: method, Params: params}
 			if c.opts.OnNotification != nil {
 				func() {
 					defer func() { _ = recover() }()
@@ -337,17 +347,22 @@ func (c *Client) readLoop(r interface{ Read([]byte) (int, error) }) {
 			}
 		}
 	}
-	// EOF: fail everything pending.
+	// EOF: fail everything pending — unless the client was already
+	// restarted, in which case c.pending belongs to the new session
+	// (request ids are monotonic, so stale responses cannot collide).
 	c.mu.Lock()
-	pending := c.pending
-	c.pending = map[int64]*pendingCall{}
+	var pending map[int64]*pendingCall
+	if c.notifs == notifs {
+		pending = c.pending
+		c.pending = map[int64]*pendingCall{}
+	}
 	c.mu.Unlock()
 	for _, call := range pending {
 		call.msg = map[string]any{"error": map[string]any{
 			"message": "app-server exited", "stderr": c.stderrTail(10)}}
 		close(call.done)
 	}
-	c.notifs <- Notification{Method: "__eof__", Params: map[string]any{}}
+	notifs <- Notification{Method: "__eof__", Params: map[string]any{}}
 }
 
 func (c *Client) handleServerRequest(msg map[string]any) {
@@ -761,6 +776,11 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 	}
 	deadline := time.Now().Add(timeout)
 	timedOut := false
+	// Bind to the current session's channel: if the client is closed
+	// and restarted mid-wait, this wait still sees its own __eof__.
+	c.mu.Lock()
+	notifs := c.notifs
+	c.mu.Unlock()
 	// Tracker always runs: it feeds both OnProgress lines and the
 	// persisted status file.
 	tracker := NewProgressTracker(heartbeat)
@@ -807,7 +827,7 @@ func (c *Client) WaitTurn(threadID, turnID string, opts WaitOptions) (*TurnResul
 		}
 		var notif Notification
 		select {
-		case notif = <-c.notifs:
+		case notif = <-notifs:
 		case <-time.After(waitSlice):
 			// Refresh the status file even in silence so `mcodex
 			// status` sees a fresh UpdatedAt (and not "stale").

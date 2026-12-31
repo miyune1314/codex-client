@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Restarting a client works.** `Close` followed by `Start` on the same
+  `Client` no longer fails the new session's first `WaitTurn` with a
+  stale "app-server exited": each session gets its own notification
+  channel, and a dead session's EOF can no longer fail the new
+  session's pending requests.
+
 - **Invalid invocations fail fast.** Unknown commands, a bad `--timeout`,
   a missing prompt/query/thread action, and a non-finite `--heartbeat`
   are now rejected with a usage error (exit 2) before the app-server is
