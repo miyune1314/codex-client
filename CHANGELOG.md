@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Non-positive `--concurrency`/`--limit` are usage errors.**
+  `mcodex queue --concurrency 0` (or a negative) used to be silently
+  clamped to serial execution, and `mcodex threads --limit 0` was
+  forwarded to the app-server as-is. Both are now rejected (exit 2)
+  before the queue file is opened or the app-server launches, like
+  `status --limit` already was.
+
 - **Unexpected arguments are usage errors, not silently dropped.**
   `mcodex review fix the bug` used to discard the words and start a
   default review anyway; `threads`/`diff`/`models`/`usage`/`limits`/

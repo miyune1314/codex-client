@@ -277,6 +277,13 @@ func queueCmd(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	// A non-positive concurrency used to be silently clamped to 1, so
+	// `--concurrency 0` (or a typo'd negative) ran serially with no
+	// hint the value was not what was asked for.
+	if *concurrency < 1 {
+		fmt.Fprintln(os.Stderr, "mcodex queue: --concurrency must be a positive number")
+		return 2
+	}
 	if *status {
 		if fs.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "usage: mcodex queue --status [--json]")
@@ -331,9 +338,6 @@ func queueCmd(args []string) int {
 		queueCwd = wd
 	}
 	queueConcurrency := *concurrency
-	if queueConcurrency < 1 {
-		queueConcurrency = 1
-	}
 	recorder, err := codex.NewQueueStateRecorder("", queueConcurrency, queueCwd, labels, tasks)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mcodex queue: cannot persist queue state:", err)
@@ -629,6 +633,10 @@ func run(args []string) int {
 	}
 	if math.IsNaN(*heartbeat) || math.IsInf(*heartbeat, 0) {
 		fmt.Fprintln(os.Stderr, "mcodex: --heartbeat must be a finite number of seconds")
+		return 2
+	}
+	if cmd == "threads" && *limit <= 0 {
+		fmt.Fprintln(os.Stderr, "mcodex threads: --limit must be a positive number")
 		return 2
 	}
 	// Positional arguments a command does not take must not be silently

@@ -27,6 +27,10 @@ func TestRunValidatesBeforeStartingAppServer(t *testing.T) {
 		{"thread", "show", "some-id", "extra"},
 		{"thread", "name", "some-id"},
 		{"thread", "name", "some-id", "two", "words"},
+		// A non-positive threads --limit used to be forwarded to the
+		// app-server as-is instead of failing as a usage error.
+		{"threads", "--limit", "0"},
+		{"threads", "--limit", "-1"},
 	}
 	for _, args := range cases {
 		if got := run(args); got != 2 {
@@ -38,6 +42,22 @@ func TestRunValidatesBeforeStartingAppServer(t *testing.T) {
 func TestQueueValidatesHeartbeatBeforeOpeningFile(t *testing.T) {
 	if got := queueCmd([]string{"--heartbeat", "+Inf", "/nonexistent/queue.txt"}); got != 2 {
 		t.Errorf("queueCmd(--heartbeat +Inf ...) = %d, want 2", got)
+	}
+}
+
+// A non-positive --concurrency used to be silently clamped to 1; it
+// is a usage error now, rejected before the queue file is opened
+// (and alongside --status, which ignores the value entirely).
+func TestQueueRejectsNonPositiveConcurrency(t *testing.T) {
+	cases := [][]string{
+		{"--concurrency", "0", "/nonexistent/queue.txt"},
+		{"--concurrency", "-3", "/nonexistent/queue.txt"},
+		{"--status", "--concurrency", "0"},
+	}
+	for _, args := range cases {
+		if got := queueCmd(args); got != 2 {
+			t.Errorf("queueCmd(%q) = %d, want 2", args, got)
+		}
 	}
 }
 
