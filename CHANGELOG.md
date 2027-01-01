@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Unexpected arguments are usage errors, not silently dropped.**
+  `mcodex review fix the bug` used to discard the words and start a
+  default review anyway; `threads`/`diff`/`models`/`usage`/`limits`/
+  `config`/`skills`/`mcp` ignored stray positionals, `search-files`
+  ignored everything after the first query word, `thread show ID extra`
+  ignored `extra`, and `thread name ID` with no NAME cleared the
+  thread's name. All are now rejected (exit 2) before the app-server
+  launches.
+
 - **Progress bar survives corrupt plan counts.** A status record with
   `planDone` outside `[0, planTotal]` (corrupt or hand-edited) made
   `mcodex status <id>` panic on a negative `strings.Repeat` count. The

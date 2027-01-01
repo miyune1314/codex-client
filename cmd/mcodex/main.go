@@ -631,6 +631,14 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "mcodex: --heartbeat must be a finite number of seconds")
 		return 2
 	}
+	// Positional arguments a command does not take must not be silently
+	// dropped: `mcodex review fix the bug` used to discard the words and
+	// start a default review anyway, and `mcodex thread name ID` (no
+	// NAME) cleared the thread's name.
+	unexpected := func(arg string) int {
+		fmt.Fprintf(os.Stderr, "mcodex %s: unexpected argument %q\n", cmd, arg)
+		return 2
+	}
 	switch cmd {
 	case "run":
 		if len(positional) == 0 {
@@ -642,16 +650,34 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "mcodex search-files: query required")
 			return 2
 		}
+		if len(positional) > 1 {
+			return unexpected(positional[1])
+		}
 	case "thread":
 		if len(positional) < 2 {
 			fmt.Fprintln(os.Stderr, "usage: mcodex thread show|fork|archive|unarchive|compact ID | name ID NAME")
 			return 2
 		}
 		switch positional[0] {
-		case "show", "fork", "archive", "unarchive", "compact", "name":
+		case "show", "fork", "archive", "unarchive", "compact":
+			if len(positional) > 2 {
+				return unexpected(positional[2])
+			}
+		case "name":
+			if len(positional) < 3 {
+				fmt.Fprintln(os.Stderr, "usage: mcodex thread name ID NAME")
+				return 2
+			}
+			if len(positional) > 3 {
+				return unexpected(positional[3])
+			}
 		default:
 			fmt.Fprintln(os.Stderr, "mcodex thread: unknown action", positional[0])
 			return 2
+		}
+	default: // review, threads, diff, models, usage, limits, config, skills, mcp
+		if len(positional) > 0 {
+			return unexpected(positional[0])
 		}
 	}
 

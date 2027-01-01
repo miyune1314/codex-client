@@ -15,6 +15,18 @@ func TestRunValidatesBeforeStartingAppServer(t *testing.T) {
 		{"search-files"},
 		{"thread"},
 		{"thread", "bogus", "some-id"},
+		// Positional arguments the command does not take used to be
+		// silently dropped: `review fix the bug` started a default
+		// review, `thread name ID` cleared the name.
+		{"review", "fix", "the", "bug"},
+		{"threads", "extra"},
+		{"diff", "extra"},
+		{"models", "extra"},
+		{"usage", "extra"},
+		{"search-files", "query", "extra"},
+		{"thread", "show", "some-id", "extra"},
+		{"thread", "name", "some-id"},
+		{"thread", "name", "some-id", "two", "words"},
 	}
 	for _, args := range cases {
 		if got := run(args); got != 2 {
