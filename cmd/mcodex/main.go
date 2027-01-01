@@ -105,6 +105,26 @@ func statusCmd(args []string) int {
 		positional = append(positional, fs.Arg(0))
 		args = fs.Args()[1:]
 	}
+	// Reject arguments that would otherwise be silently ignored:
+	// a second ref, --finished without --prune (it deletes nothing
+	// on its own), a ref alongside --prune (pruning ignores it),
+	// and a non-positive --limit (previously meant "no limit").
+	if len(positional) > 1 {
+		fmt.Fprintf(os.Stderr, "mcodex status: unexpected argument %q\n", positional[1])
+		return 2
+	}
+	if *finished && !*prune {
+		fmt.Fprintln(os.Stderr, "mcodex status: --finished only applies with --prune")
+		return 2
+	}
+	if *prune && len(positional) > 0 {
+		fmt.Fprintf(os.Stderr, "mcodex status: --prune takes no task ref (got %q)\n", positional[0])
+		return 2
+	}
+	if *limit <= 0 {
+		fmt.Fprintln(os.Stderr, "mcodex status: --limit must be a positive number")
+		return 2
+	}
 	now := time.Now()
 	if *prune {
 		n, err := codex.PruneStatuses("", *finished)

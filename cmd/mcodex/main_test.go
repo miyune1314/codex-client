@@ -28,3 +28,20 @@ func TestQueueValidatesHeartbeatBeforeOpeningFile(t *testing.T) {
 		t.Errorf("queueCmd(--heartbeat +Inf ...) = %d, want 2", got)
 	}
 }
+
+// status arguments that used to be silently ignored are usage
+// errors now. None of these may prune or list anything.
+func TestStatusCmdValidatesArgs(t *testing.T) {
+	cases := [][]string{
+		{"last", "extra"},
+		{"--finished"},
+		{"--prune", "last"},
+		{"--limit", "0"},
+		{"--limit", "-1"},
+	}
+	for _, args := range cases {
+		if got := statusCmd(args); got != 2 {
+			t.Errorf("statusCmd(%q) = %d, want 2", args, got)
+		}
+	}
+}

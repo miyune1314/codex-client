@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`mcodex status` rejects silently-ignored arguments.** A second
+  task ref, `--finished` without `--prune`, a ref alongside
+  `--prune`, and a non-positive `--limit` (previously "no limit")
+  are now usage errors (exit 2) instead of being swallowed.
+
 - **Restarting a client works.** `Close` followed by `Start` on the same
   `Client` no longer fails the new session's first `WaitTurn` with a
   stale "app-server exited": each session gets its own notification
