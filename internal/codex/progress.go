@@ -26,12 +26,19 @@ func ProgressBar(done, total int) string {
 }
 
 func progressBarWidth(done, total, width int) string {
-	if total <= 0 {
+	if total <= 0 || width <= 0 {
 		return ""
 	}
-	filled := int(math.Round(float64(width*done) / float64(total)))
+	// done comes from persisted status records, which may be corrupt or
+	// hand-edited (done > total, negative): clamp the bar and percent
+	// instead of panicking on a negative Repeat count. The raw counts
+	// stay visible so the inconsistency is not hidden. Float math also
+	// avoids width*done overflowing on absurd values.
+	ratio := min(max(float64(done)/float64(total), 0), 1)
+	filled := int(math.Round(float64(width) * ratio))
+	pct := int(math.Round(100 * ratio))
 	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled) +
-		fmt.Sprintf(" %d/%d (%d%%)", done, total, int(math.Round(100*float64(done)/float64(total))))
+		fmt.Sprintf(" %d/%d (%d%%)", done, total, pct)
 }
 
 func truncate(s string, n int) string {

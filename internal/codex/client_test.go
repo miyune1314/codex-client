@@ -224,6 +224,20 @@ func TestProgressTracker(t *testing.T) {
 	}
 }
 
+// Corrupt/hand-edited status records can carry planDone outside
+// [0, planTotal]; rendering must clamp, not panic.
+func TestProgressBarOutOfRange(t *testing.T) {
+	if got := ProgressBar(5, 4); got != "██████████ 5/4 (100%)" {
+		t.Fatalf("over-total: %q", got)
+	}
+	if got := ProgressBar(-1, 4); got != "░░░░░░░░░░ -1/4 (0%)" {
+		t.Fatalf("negative: %q", got)
+	}
+	if got := ProgressBar(1<<62, 4); !strings.HasSuffix(got, "(100%)") {
+		t.Fatalf("huge done: %q", got)
+	}
+}
+
 func TestErrorClassification(t *testing.T) {
 	cases := []struct {
 		raw  any
