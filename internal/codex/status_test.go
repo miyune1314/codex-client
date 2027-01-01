@@ -159,6 +159,67 @@ func TestPruneStatusRetentionKeepsQueueFiles(t *testing.T) {
 	}
 }
 
+func TestPruneStatusDirRemovesSideFilesAndOrphans(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	write := func(name string, mod time.Time) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// maxStatusFiles+2 tasks, oldest first; each with answer+diff.
+	for i := 0; i < maxStatusFiles+2; i++ {
+		id := fmt.Sprintf("thread-%03d", i)
+		mod := now.Add(-time.Duration(maxStatusFiles+2-i) * time.Minute)
+		p := filepath.Join(dir, id+".json")
+		body := fmt.Sprintf(`{"threadId":%q,"state":"completed"}`, id)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+		write(id+".answer.txt", mod)
+		write(id+".diff", mod)
+	}
+	// Orphans from an earlier retention pass, a fresh orphan that may
+	// still be racing a finishing task, and crash-leftover tmp files.
+	write("gone.answer.txt", now.Add(-time.Hour))
+	write("gone.diff", now.Add(-time.Hour))
+	write("fresh.answer.txt", now)
+	write("thread-000.json.tmp123", now.Add(-time.Hour))
+	write("thread-001.json.tmp456", now)
+
+	pruneStatusDir(dir)
+
+	exists := func(name string) bool {
+		_, err := os.Stat(filepath.Join(dir, name))
+		return err == nil
+	}
+	for _, name := range []string{
+		"thread-000.json", "thread-000.answer.txt", "thread-000.diff",
+		"thread-001.json", "thread-001.answer.txt", "thread-001.diff",
+		"gone.answer.txt", "gone.diff", "thread-000.json.tmp123",
+	} {
+		if exists(name) {
+			t.Errorf("%s should have been pruned", name)
+		}
+	}
+	for _, name := range []string{
+		"thread-002.json", "thread-002.answer.txt", "thread-002.diff",
+		"fresh.answer.txt", "thread-001.json.tmp456",
+	} {
+		if !exists(name) {
+			t.Errorf("%s should have been kept", name)
+		}
+	}
+}
+
 func TestWaitTurnRecordsStatus(t *testing.T) {
 	dir := t.TempDir()
 	cx := fakeClient(t)

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Status retention cleans up side files.** The 50-record cap used to
+  delete only the status `.json`, leaving every pruned task's
+  `.answer.txt`/`.diff` in the state dir forever (58 orphans on one
+  machine). Retention now removes a pruned task's side files with it,
+  sweeps pre-existing orphans and crash-leftover `.json.tmp<PID>` files
+  older than the stale window, and a failed atomic rename no longer
+  leaves its tmp file behind.
+
 - **`mcodex status` rejects silently-ignored arguments.** A second
   task ref, `--finished` without `--prune`, a ref alongside
   `--prune`, and a non-positive `--limit` (previously "no limit")

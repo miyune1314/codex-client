@@ -288,10 +288,17 @@ func (r *statusRecorder) write() {
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, r.path())
+	if err := os.Rename(tmp, r.path()); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
-// pruneStatusDir keeps only the newest maxStatusFiles status files.
+// pruneStatusDir keeps only the newest maxStatusFiles status files and
+// sweeps side files whose status file is gone. Retention used to delete
+// only the .json, leaving every pruned task's .answer.txt/.diff behind
+// forever; a crash mid-write likewise orphaned .json.tmp<PID> files.
+// Side files are only swept once older than staleAfter so a task that
+// is finishing right now is never raced.
 func pruneStatusDir(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -302,11 +309,43 @@ func pruneStatusDir(dir string) {
 		mod  time.Time
 	}
 	var files []f
+	jsonBases := map[string]bool{}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if e.IsDir() {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if strings.HasSuffix(e.Name(), ".json") {
+			jsonBases[strings.TrimSuffix(e.Name(), ".json")] = true
+		}
+	}
+	now := time.Now()
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.Contains(name, ".json.tmp") {
+			if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > staleAfter {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
+			continue
+		}
+		if base, ok := strings.CutSuffix(name, ".answer.txt"); ok {
+			if !jsonBases[base] {
+				removeIfOld(dir, name, e, now)
+			}
+			continue
+		}
+		if base, ok := strings.CutSuffix(name, ".diff"); ok {
+			if !jsonBases[base] {
+				removeIfOld(dir, name, e, now)
+			}
+			continue
+		}
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
@@ -315,7 +354,7 @@ func pruneStatusDir(dir string) {
 			continue
 		}
 		if info, err := e.Info(); err == nil {
-			files = append(files, f{e.Name(), info.ModTime()})
+			files = append(files, f{name, info.ModTime()})
 		}
 	}
 	if len(files) <= maxStatusFiles {
@@ -323,7 +362,16 @@ func pruneStatusDir(dir string) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
 	for _, old := range files[maxStatusFiles:] {
-		_ = os.Remove(filepath.Join(dir, old.name))
+		base := filepath.Join(dir, strings.TrimSuffix(old.name, ".json"))
+		_ = os.Remove(base + ".json")
+		_ = os.Remove(base + ".answer.txt")
+		_ = os.Remove(base + ".diff")
+	}
+}
+
+func removeIfOld(dir, name string, e os.DirEntry, now time.Time) {
+	if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > staleAfter {
+		_ = os.Remove(filepath.Join(dir, name))
 	}
 }
 
